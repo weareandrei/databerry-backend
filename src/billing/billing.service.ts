@@ -7,6 +7,8 @@ import {
 } from '@nestjs/common'
 import Stripe from 'stripe'
 import { getPrimaryFrontendUrl } from '../common/frontend-url'
+import { warnOnce } from '../common/schema-compat'
+import { decideSubscriptionAction, isStaleEvent } from './billing-state'
 import { BillingRepository } from './billing.repository'
 
 /**
@@ -29,8 +31,9 @@ import { BillingRepository } from './billing.repository'
  *   2. Process subscription lifecycle webhooks (`customer.subscription.created`,
  *      `customer.subscription.updated`, `customer.subscription.deleted`):
  *      map the Stripe customer back to the Databerry account and
- *      update `accounts.plan_id` based on the subscription's
- *      current price.
+ *      update `accounts.plan_id` from the subscription's status and
+ *      price. Status → plan rules, "only the current subscription can
+ *      downgrade" and out-of-order protection are in `billing-state.ts`.
  *
  * Env vars consumed:
  *   - STRIPE_SECRET_KEY             — platform secret (sk_test_… / sk_live_…)
@@ -175,20 +178,40 @@ export class BillingService {
       }
     }
 
-    const customer = await this.getStripe().customers.create({
-      email: userEmail,
-      metadata: { databerry_user_id: userId },
-    })
+    // Duplicate-safety, two layers:
+    //  1. Stripe idempotency key per (account, previously-stored id): a
+    //     double-clicked "Upgrade" (two concurrent requests) gets the SAME
+    //     customer back from Stripe instead of two. Including the stale id
+    //     means a deleted/foreign-mode customer still gets a fresh one.
+    //  2. Conditional DB write: only store our id if the row still holds
+    //     what we read; if another request won, use its id.
+    const previousId = (account.stripe_customer_id as string | null) ?? null
+    const customer = await this.getStripe().customers.create(
+      {
+        email: userEmail,
+        metadata: { databerry_user_id: userId },
+      },
+      { idempotencyKey: `databerry-customer:${userId}:${previousId ?? 'none'}` },
+    )
 
-    const { error: updateError } = await this.billingRepository.updateStripeCustomerId(
+    const { storedId, error: updateError } = await this.billingRepository.claimStripeCustomerId(
       userId,
       customer.id,
+      previousId,
     )
 
     if (updateError) {
       this.logger.warn(
         `Stripe customer ${customer.id} created but DB write failed: ${updateError.message}`,
       )
+      return customer.id
+    }
+
+    if (storedId && storedId !== customer.id) {
+      this.logger.warn(
+        `Concurrent customer creation for user ${userId} — using stored ${storedId}, ${customer.id} is unused`,
+      )
+      return storedId
     }
 
     return customer.id
@@ -224,14 +247,10 @@ export class BillingService {
 
     switch (event.type) {
       case 'customer.subscription.created':
-      case 'customer.subscription.updated': {
-        const sub = event.data.object as Stripe.Subscription
-        await this.handleSubscriptionUpsert(sub)
-        return
-      }
+      case 'customer.subscription.updated':
       case 'customer.subscription.deleted': {
         const sub = event.data.object as Stripe.Subscription
-        await this.handleSubscriptionDeleted(sub)
+        await this.applySubscriptionEvent(event.type, event.created, sub)
         return
       }
       default:
@@ -240,93 +259,103 @@ export class BillingService {
     }
   }
 
-  private async handleSubscriptionUpsert(sub: Stripe.Subscription): Promise<void> {
+  /**
+   * Apply one subscription lifecycle event to the account. The decision
+   * (status → plan, "is this the current subscription", "is this event
+   * stale") lives in `billing-state.ts`; this method only does the I/O.
+   *
+   * Throws on DB failure so the webhook answers 5xx and Stripe retries.
+   * Unresolvable events (no matching account, unknown price) are logged
+   * and acknowledged — retrying them can't succeed.
+   */
+  private async applySubscriptionEvent(
+    eventType: string,
+    eventCreated: number,
+    sub: Stripe.Subscription,
+  ): Promise<void> {
+    const customerId = typeof sub.customer === 'string' ? sub.customer : sub.customer.id
     const userIdFromMetadata = sub.metadata?.databerry_user_id ?? null
-    let userId: string | null = userIdFromMetadata
 
-    if (!userId) {
-      const customerId =
-        typeof sub.customer === 'string' ? sub.customer : sub.customer.id
+    const lookup = await this.billingRepository.findBillingState(
+      userIdFromMetadata ? { userId: userIdFromMetadata } : { customerId },
+    )
+    if (lookup.error) {
+      throw new Error(`billing state lookup failed for sub ${sub.id}: ${lookup.error.message}`)
+    }
+    const account = lookup.data
+    if (!account) {
+      this.logger.warn(
+        `Subscription ${sub.id} (${eventType}) has no matching account (customer=${customerId})`,
+      )
+      return
+    }
+    const userId = account.user_id
 
-      const { data: account, error } =
-        await this.billingRepository.findUserIdByStripeCustomerId(customerId)
+    if (lookup.hasEventColumn && isStaleEvent(eventCreated, account.stripe_last_event_created)) {
+      this.logger.log(
+        `Ignoring out-of-order ${eventType}  user=${userId}  sub=${sub.id}  ` +
+          `event.created=${eventCreated} < last applied ${account.stripe_last_event_created}`,
+      )
+      return
+    }
 
-      if (error || !account) {
-        this.logger.warn(
-          `Subscription ${sub.id} has no matching account (customer=${customerId})`,
-        )
+    const action = decideSubscriptionAction({
+      eventType,
+      status: sub.status,
+      subscriptionId: sub.id,
+      currentSubscriptionId: account.stripe_subscription_id,
+    })
+
+    if (action.kind === 'ignore') {
+      this.logger.log(`No plan change  user=${userId}  sub=${sub.id}  (${action.reason})`)
+      return
+    }
+
+    let patch: { plan_id: string; stripe_subscription_id: string | null }
+    if (action.kind === 'revert_to_free') {
+      patch = { plan_id: 'free', stripe_subscription_id: null }
+    } else {
+      const priceId = sub.items.data[0]?.price.id
+      if (!priceId) {
+        this.logger.warn(`Subscription ${sub.id} has no price — skipping`)
         return
       }
-      userId = account.user_id
+      const { data: plan, error: planError } =
+        await this.billingRepository.findPlanByStripePriceId(priceId)
+      if (planError || !plan) {
+        this.logger.warn(`Subscription ${sub.id} uses unknown stripe_price_id=${priceId}`)
+        return
+      }
+      patch = { plan_id: plan.id as string, stripe_subscription_id: sub.id }
     }
 
-    if (sub.status === 'canceled' || sub.status === 'incomplete_expired') {
-      this.logger.debug(
-        `Skipping sub upsert for terminal state: ${sub.status} sub=${sub.id}`,
-      )
-      return
-    }
-
-    const priceId = sub.items.data[0]?.price.id
-    if (!priceId) {
-      this.logger.warn(`Subscription ${sub.id} has no price — skipping`)
-      return
-    }
-
-    const { data: plan, error: planError } =
-      await this.billingRepository.findPlanByStripePriceId(priceId)
-
-    if (planError || !plan) {
-      this.logger.warn(
-        `Subscription ${sub.id} uses unknown stripe_price_id=${priceId}`,
-      )
-      return
-    }
-
-    const { error: updateError } = await this.billingRepository.updateSubscription(
-      userId!,
-      plan.id,
-      sub.id,
+    const { applied, error } = await this.billingRepository.applyPlanChange(
+      userId,
+      patch,
+      lookup.hasEventColumn ? eventCreated : null,
     )
+    if (error) {
+      this.logger.error(`Failed to update plan for user ${userId}: ${error.message}`)
+      throw new Error(error.message)
+    }
+    if (!applied) {
+      // The conditional write matched nothing: a newer event for this
+      // account was applied between our read and write.
+      this.logger.log(`Ignoring ${eventType} for user ${userId} — a newer event already applied`)
+      return
+    }
 
-    if (updateError) {
-      this.logger.error(
-        `Failed to update plan for user ${userId}: ${updateError.message}`,
+    if (!lookup.hasEventColumn) {
+      warnOnce(
+        this.logger,
+        'accounts.stripe_last_event_created',
+        'accounts.stripe_last_event_created is missing — billing events are applied without ' +
+          'out-of-order protection. Apply scripts/2026-12-billing-event-order.sql.',
       )
-      throw updateError
     }
 
     this.logger.log(
-      `Upserted subscription  user=${userId}  plan=${plan.id}  sub=${sub.id}`,
+      `Applied ${eventType}  user=${userId}  plan=${patch.plan_id}  sub=${sub.id}  status=${sub.status}`,
     )
-  }
-
-  private async handleSubscriptionDeleted(sub: Stripe.Subscription): Promise<void> {
-    const userIdFromMetadata = sub.metadata?.databerry_user_id ?? null
-    let userId: string | null = userIdFromMetadata
-
-    if (!userId) {
-      const customerId =
-        typeof sub.customer === 'string' ? sub.customer : sub.customer.id
-      const { data: account } =
-        await this.billingRepository.findUserIdByStripeCustomerId(customerId)
-      userId = account?.user_id ?? null
-    }
-
-    if (!userId) {
-      this.logger.warn(`Cancelled subscription ${sub.id} — no matching account`)
-      return
-    }
-
-    const { error } = await this.billingRepository.revertToFree(userId)
-
-    if (error) {
-      this.logger.error(
-        `Failed to revert plan on cancel for user ${userId}: ${error.message}`,
-      )
-      throw error
-    }
-
-    this.logger.log(`Reverted to free  user=${userId}  sub=${sub.id}`)
   }
 }
