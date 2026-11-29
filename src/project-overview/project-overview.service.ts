@@ -969,10 +969,11 @@ export class ProjectOverviewService {
   }
 
   /**
-   * Per-country visitor breakdown for the overview Countries tab.
-   * Same provider routing as `fetchUsers` (PostHog only — GA support
-   * deferred). `share` is precomputed server-side so the panel
-   * doesn't have to recompute the denominator on every render.
+   * Per-country visitor breakdown for the overview Countries tab, from
+   * whichever traffic provider the project uses — GA (`countryId`) or
+   * PostHog (`$geoip_country_code`); both give ISO-2 codes. `share` is
+   * precomputed server-side so the panel doesn't have to recompute the
+   * denominator on every render.
    */
   async fetchCountries(
     userId: string,
@@ -988,38 +989,43 @@ export class ProjectOverviewService {
 
     const provider = await this.pickTrafficProvider(userId, projectId)
     if (!provider) return { countries: [], provider: null }
-    if (provider.type === 'google_analytics') {
-      // GA exposes geoip via `country` dimension but the panel uses
-      // ISO-2 codes for flag rendering; map-from-display-name is
-      // ambiguous (UK vs GB, USA vs US, etc.). Deferred until we add
-      // a GA-native countries query.
-      return { countries: [], provider: 'google_analytics' }
-    }
 
+    let rows: { countryCode: string; countryName: string; visitors: number }[] = []
     try {
-      const ph = await getPosthogCredentials(provider.connectionId, this.posthogCredentialsService)
-      if (!ph) return { countries: [], provider: 'posthog' }
-
-      const rows = await fetchPosthogCountriesList(
-        new PosthogApiClient(ph),
-        dateFrom,
-        dateTo,
-        limit,
-        this.logger,
-        tz,
-      )
-      const totalVisitors = rows.reduce((sum, r) => sum + r.visitors, 0)
-      const countries: OverviewCountry[] = rows.map(r => ({
-        countryCode: r.countryCode,
-        countryName: r.countryName,
-        visitors: r.visitors,
-        share: totalVisitors > 0 ? r.visitors / totalVisitors : 0,
-      }))
-      return { countries, provider: 'posthog' }
+      if (provider.type === 'google_analytics') {
+        const token = await this.gaOAuthService.ensureFreshToken(provider.connectionId)
+        const propertyId = await this.gaOAuthService.getPropertyId(provider.connectionId)
+        rows = await new GoogleAnalyticsDataClient(token, provider.connectionId).fetchCountriesList(
+          propertyId,
+          dateFrom,
+          dateTo,
+          limit,
+        )
+      } else {
+        const ph = await getPosthogCredentials(provider.connectionId, this.posthogCredentialsService)
+        if (!ph) return { countries: [], provider: 'posthog' }
+        rows = await fetchPosthogCountriesList(
+          new PosthogApiClient(ph),
+          dateFrom,
+          dateTo,
+          limit,
+          this.logger,
+          tz,
+        )
+      }
     } catch (err) {
-      this.logger.warn(`fetchCountries PostHog error: ${String(err)}`)
-      return { countries: [], provider: 'posthog' }
+      this.logger.warn(`fetchCountries ${provider.type} error: ${String(err)}`)
+      return { countries: [], provider: provider.type }
     }
+
+    const totalVisitors = rows.reduce((sum, r) => sum + r.visitors, 0)
+    const countries: OverviewCountry[] = rows.map(r => ({
+      countryCode: r.countryCode,
+      countryName: r.countryName,
+      visitors: r.visitors,
+      share: totalVisitors > 0 ? r.visitors / totalVisitors : 0,
+    }))
+    return { countries, provider: provider.type }
   }
 
   /**

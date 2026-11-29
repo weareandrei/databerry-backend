@@ -23,6 +23,13 @@ export interface GAPageRow {
   visitors: number
 }
 
+export interface GACountryRow {
+  /** ISO 3166-1 alpha-2, upper-case (GA's `countryId`). */
+  countryCode: string
+  countryName: string
+  visitors: number
+}
+
 type ReportRow = {
   dimensionValues?: { value: string }[]
   metricValues?: { value: string }[]
@@ -149,6 +156,35 @@ export class GoogleAnalyticsDataClient {
       pageviews: parseInt(row.metricValues![0].value, 10) || 0,
       visitors: parseInt(row.metricValues![1].value, 10) || 0,
     }))
+  }
+
+  /**
+   * Visitors per country. `countryId` is GA4's ISO-3166 alpha-2 code — the
+   * same code PostHog's `$geoip_country_code` gives — so flags render the
+   * same whichever tool is connected. `(not set)` rows (no geo data) are
+   * dropped.
+   */
+  async fetchCountriesList(
+    propertyId: string,
+    dateFrom: string,
+    dateTo: string,
+    limit: number,
+  ): Promise<GACountryRow[]> {
+    const safeLimit = Math.max(1, Math.min(250, Math.floor(limit)))
+    const data = await this.runReport(propertyId, {
+      dateRanges: [{ startDate: dateFrom, endDate: dateTo }],
+      dimensions: [{ name: 'countryId' }, { name: 'country' }],
+      metrics: [{ name: 'totalUsers' }],
+      orderBys: [{ metric: { metricName: 'totalUsers' }, desc: true }],
+      limit: safeLimit,
+    })
+    return (data.rows ?? [])
+      .map(row => ({
+        countryCode: (row.dimensionValues![0].value ?? '').toUpperCase(),
+        countryName: row.dimensionValues![1].value ?? '',
+        visitors: parseInt(row.metricValues![0].value, 10) || 0,
+      }))
+      .filter(row => /^[A-Z]{2}$/.test(row.countryCode))
   }
 
   async fetchMetricByBucket(
