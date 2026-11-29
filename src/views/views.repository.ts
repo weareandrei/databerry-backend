@@ -168,7 +168,7 @@ export class ViewsRepository {
     return this.supabaseService
       .getClient()
       .from('views')
-      .select('id')
+      .select('id, user_id')
       .eq('connection_id', connectionId)
       .eq('type', viewType)
       .maybeSingle()
@@ -187,7 +187,7 @@ export class ViewsRepository {
     return this.supabaseService
       .getClient()
       .from('views')
-      .select('id, type, config')
+      .select('id, type, config, user_id')
       .eq('connection_id', connectionId)
   }
 
@@ -195,7 +195,7 @@ export class ViewsRepository {
     return this.supabaseService
       .getClient()
       .from('views')
-      .select('type')
+      .select('type, user_id')
       .eq('id', viewId)
       .single()
   }
@@ -281,7 +281,7 @@ export class ViewsRepository {
       .getClient()
       .from('views_values')
       .select(
-        'id, view_id, created_at, views!inner(type, connection_id, config, connections!inner(type))',
+        'id, view_id, created_at, views!inner(type, connection_id, config, user_id, connections!inner(type))',
       )
       .eq('needs_sync', true)
       .in('created_at', dates)

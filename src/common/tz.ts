@@ -146,3 +146,44 @@ export function hourlyBucketCount(
 export function hourInTz(date: Date, tz: string): number {
   return fieldsInTz(date, tz).hour
 }
+
+/**
+ * `safeTzLiteral` plus a real IANA check: returns `tz` only if
+ * `Intl.DateTimeFormat` accepts it, else `'UTC'`. Use this before doing
+ * date math in a tz that came from a request or the DB (`safeTzLiteral`
+ * alone lets through well-formed but unknown names like `Foo/Bar`, which
+ * make `Intl` throw).
+ */
+export function validTzOrUtc(tz: string | undefined | null): string {
+  const safe = safeTzLiteral(tz)
+  if (safe === 'UTC') return safe
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: safe })
+    return safe
+  } catch {
+    return 'UTC'
+  }
+}
+
+/**
+ * Today's calendar date ("YYYY-MM-DD") as seen in `tz` — the user's "today",
+ * not UTC's. Invalid / missing tz falls back to UTC.
+ */
+export function todayInTz(tz: string | undefined | null, now: Date = new Date()): string {
+  return dateStrInTz(now, validTzOrUtc(tz))
+}
+
+/** `YYYY-MM-DD` shifted by `days` (calendar arithmetic, no tz involved). */
+export function addDaysToDateStr(yyyymmdd: string, days: number): string {
+  const [y, m, d] = yyyymmdd.split('-').map(n => parseInt(n, 10))
+  const next = new Date(Date.UTC(y, m - 1, d + days))
+  return `${next.getUTCFullYear()}-${pad2(next.getUTCMonth() + 1)}-${pad2(next.getUTCDate())}`
+}
+
+/** Strict `YYYY-MM-DD` that is also a real calendar date. */
+export function isDateStr(s: unknown): s is string {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false
+  const [y, m, d] = s.split('-').map(n => parseInt(n, 10))
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+}

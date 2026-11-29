@@ -15,7 +15,14 @@ import {
   type TopCustomerRow,
 } from './storage-queries'
 import type { ChartPoint } from './stripe-api.helpers'
-import { hourInTz, hourlyBucketCount } from '../../common/tz'
+import {
+  addDaysToDateStr,
+  dateStrInTz,
+  hourInTz,
+  hourlyBucketCount,
+  todayInTz,
+  validTzOrUtc,
+} from '../../common/tz'
 
 /**
  * View types backed by `fetchLiveValue`. Centralised so the dispatch check
@@ -201,9 +208,9 @@ export class StripeViewsService {
     dateTo?: string,
     tz: string = 'UTC',
   ): Promise<{ customers: TopCustomerRow[]; unavailable?: boolean }> {
-    const todayStr = new Date().toISOString().split('T')[0]
-    const from = dateFrom ?? todayStr
-    const to = dateTo ?? from
+    const ctx = buildViewFetchContext(dateFrom, dateTo, tz)
+    const { from, to } = ctx
+    tz = ctx.tz
 
     this.logger.log(
       `\n  ► fetchTopCustomers  connectionId=${connectionId}  ${from}→${to}  tz=${tz}`,
@@ -251,23 +258,24 @@ export class StripeViewsService {
     this.logger.log(
       `\n  ► fetchChartData  connectionId=${connectionId}  viewType=${viewType}  ${dateFrom ?? '?'}→${dateTo ?? '?'}  mode=${mode ?? '?'}  tz=${tz}`,
     )
+    tz = validTzOrUtc(tz)
+    // The user's today, not UTC's — the range and bucket math below are
+    // all in `tz`.
+    const todayStr = todayInTz(tz)
 
     if (viewType === 'stripe_gross_today') {
-      const today = new Date().toISOString().split('T')[0]
-      const { rows } = await this.fetchChargesForConnection(connectionId, userId, today, today, tz)
-      return bucketByHour(rows, today, /* truncateAtNow= */ true, tz)
+      const { rows } = await this.fetchChargesForConnection(connectionId, userId, todayStr, todayStr, tz)
+      return bucketByHour(rows, todayStr, /* truncateAtNow= */ true, tz)
     }
 
     if (viewType === 'stripe_gross_week') {
-      const { from, to } = thisWeekRange()
+      const { from, to } = thisWeekRange(todayStr)
       const { rows } = await this.fetchChargesForConnection(connectionId, userId, from, to, tz)
-      return bucketByDayLabels(rows, from, to)
+      return bucketByDayLabels(rows, from, to, tz)
     }
 
     if (viewType === 'stripe_gross') {
-      const todayStr = new Date().toISOString().split('T')[0]
-      const from = dateFrom ?? todayStr
-      const to = dateTo ?? from
+      const { from, to } = buildViewFetchContext(dateFrom, dateTo, tz)
       const { rows } = await this.fetchChargesForConnection(connectionId, userId, from, to, tz)
 
       if (mode === 'daily' || (!mode && from === to)) {
@@ -281,9 +289,9 @@ export class StripeViewsService {
       // labels below (7 bars, one per weekday — readable on a week
       // range).
       if (mode === 'monthly') {
-        return bucketByWeek(rows, from, to)
+        return bucketByWeek(rows, from, to, tz)
       }
-      return bucketByDayLabels(rows, from, to)
+      return bucketByDayLabels(rows, from, to, tz)
     }
 
     throw new NotFoundException(`No chart data for view type: ${viewType}`)
@@ -371,7 +379,20 @@ function fmtHour(h: number): string {
   return `${h - 12}pm`
 }
 
-function bucketByDayLabels(rows: ChargeRow[], dateFrom: string, dateTo: string): ChartPoint[] {
+/**
+ * Index (0-based) of the charge's calendar day in `tz`, counted from
+ * `dateFrom`. The charge range is fetched in `tz` (local midnights), so
+ * the day a charge falls on must be read in `tz` too — reading the UTC
+ * date put late-evening charges on the next day's bar.
+ */
+function dayIndexInTz(created: string, dateFrom: string, tz: string): number {
+  const local = dateStrInTz(new Date(created), tz)
+  return Math.round(
+    (Date.parse(`${local}T00:00:00Z`) - Date.parse(`${dateFrom}T00:00:00Z`)) / 86_400_000,
+  )
+}
+
+function bucketByDayLabels(rows: ChargeRow[], dateFrom: string, dateTo: string, tz: string): ChartPoint[] {
   const start = new Date(`${dateFrom}T00:00:00Z`)
   const end = new Date(`${dateTo}T00:00:00Z`)
   const numDays =
@@ -379,12 +400,7 @@ function bucketByDayLabels(rows: ChargeRow[], dateFrom: string, dateTo: string):
 
   const buckets = new Array<number>(numDays).fill(0)
   for (const r of rows) {
-    const d = new Date(r.created)
-    const dayIndex = Math.floor(
-      (Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) -
-        Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate())) /
-        (1000 * 60 * 60 * 24),
-    )
+    const dayIndex = dayIndexInTz(r.created, dateFrom, tz)
     if (dayIndex >= 0 && dayIndex < numDays) buckets[dayIndex] += r.amount
   }
 
@@ -415,7 +431,7 @@ function bucketByDayLabels(rows: ChargeRow[], dateFrom: string, dateTo: string):
  * `dateTo`), not start+6 — so the user sees the true window, never a
  * label promising days that aren't there.
  */
-function bucketByWeek(rows: ChargeRow[], dateFrom: string, dateTo: string): ChartPoint[] {
+function bucketByWeek(rows: ChargeRow[], dateFrom: string, dateTo: string, tz: string): ChartPoint[] {
   const start = new Date(`${dateFrom}T00:00:00Z`)
   const end = new Date(`${dateTo}T00:00:00Z`)
   const numDays =
@@ -424,12 +440,7 @@ function bucketByWeek(rows: ChargeRow[], dateFrom: string, dateTo: string): Char
 
   const buckets = new Array<number>(numWeeks).fill(0)
   for (const r of rows) {
-    const d = new Date(r.created)
-    const dayIndex = Math.floor(
-      (Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) -
-        Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate())) /
-        (1000 * 60 * 60 * 24),
-    )
+    const dayIndex = dayIndexInTz(r.created, dateFrom, tz)
     if (dayIndex < 0 || dayIndex >= numDays) continue
     const weekIndex = Math.floor(dayIndex / 7)
     buckets[weekIndex] += r.amount
@@ -456,21 +467,9 @@ function bucketByWeek(rows: ChargeRow[], dateFrom: string, dateTo: string): Char
   })
 }
 
-function thisWeekRange(): { from: string; to: string } {
-  const now = new Date()
-  const day = now.getUTCDay()
+/** Monday → `todayStr` (the user's today, in their tz). */
+function thisWeekRange(todayStr: string): { from: string; to: string } {
+  const day = new Date(`${todayStr}T00:00:00Z`).getUTCDay()
   const daysSinceMonday = day === 0 ? 6 : day - 1
-  const monday = new Date(now)
-  monday.setUTCDate(now.getUTCDate() - daysSinceMonday)
-  monday.setUTCHours(0, 0, 0, 0)
-  const today = new Date()
-  today.setUTCHours(0, 0, 0, 0)
-
-  const fmt = (d: Date) =>
-    `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`
-  return { from: fmt(monday), to: fmt(today) }
-}
-
-function pad2(n: number): string {
-  return n < 10 ? `0${n}` : String(n)
+  return { from: addDaysToDateStr(todayStr, -daysSinceMonday), to: todayStr }
 }

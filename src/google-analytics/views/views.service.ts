@@ -7,7 +7,7 @@ import {
   metricForViewType,
   type BucketGranularity,
 } from '../google-analytics-data.client'
-import { hourlyBucketCount } from '../../common/tz'
+import { hourlyBucketCount, todayInTz } from '../../common/tz'
 
 import type { ChartMode } from '../../common/types'
 
@@ -39,8 +39,9 @@ export class GoogleAnalyticsViewsService {
     dateTo?: string,
     tz: string = 'UTC',
   ): Promise<{ value: string | null; unavailable?: boolean }> {
-    const todayStr = new Date().toISOString().split('T')[0]
     const { from, to, isSingleDay, tz: tzLit } = buildViewFetchContext(dateFrom, dateTo, tz)
+    // "Today" is the user's today (their tz), same as the default range.
+    const todayStr = todayInTz(tzLit)
     // GA's realtime endpoint is the only one without a historical mode —
     // we keep `isToday` as a separate flag from the generic
     // `isSingleDay` because they aren't the same idea (a single-day
@@ -114,9 +115,7 @@ export class GoogleAnalyticsViewsService {
       throw new NotFoundException(`No chart data for GA view type: ${viewType}`)
     }
 
-    const todayStr = new Date().toISOString().split('T')[0]
-    const from = dateFrom ?? todayStr
-    const to = dateTo ?? from
+    const { from, to } = buildViewFetchContext(dateFrom, dateTo, tz)
 
     this.logger.log(
       `fetchChartData (ga)  connectionId=${connectionId}  viewType=${viewType}  ${from}→${to}  mode=${mode ?? '?'}  tz=${tz}`,

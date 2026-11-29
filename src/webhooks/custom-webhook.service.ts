@@ -1,5 +1,7 @@
 import { Injectable, Logger, UnauthorizedException } from '@nestjs/common'
 import { createHash } from 'crypto'
+import { todayInTz } from '../common/tz'
+import { UserTimezoneService } from '../common/user-timezone.service'
 import { ViewsRepository } from '../views/views.repository'
 import { WebhooksRepository } from './webhooks.repository'
 
@@ -10,6 +12,7 @@ export class CustomWebhookService {
   constructor(
     private readonly webhooksRepository: WebhooksRepository,
     private readonly viewsRepository: ViewsRepository,
+    private readonly userTimezone: UserTimezoneService,
   ) {}
 
   async handleCustomWebhook(
@@ -49,7 +52,12 @@ export class CustomWebhookService {
       `\n  ► handleCustomWebhook\n  webhookId    : ${webhookId}\n  connectionId : ${connectionId}\n  views        : ${views.length}`,
     )
 
-    const today = new Date().toISOString().split('T')[0]
+    // No request tz on an inbound webhook: bucket into "today" in the view
+    // owner's stored timezone (user_settings.timezone, else UTC) so the
+    // count lands on the day their dashboard shows. All views of one
+    // connection share an owner.
+    const ownerId = (views[0] as { user_id?: string | null }).user_id ?? null
+    const today = todayInTz(await this.userTimezone.forUser(ownerId))
 
     for (const view of views as { id: string; type: string; config: Record<string, unknown> }[]) {
       if (view.type === 'webhook_counter' || view.type === 'webhook_append') {

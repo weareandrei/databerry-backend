@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common'
-import { localMidnightUtc } from '../../../common/tz'
+import { localMidnightUtc, todayInTz } from '../../../common/tz'
 import { CalendlyApiClient } from '../../calendly-api.client'
 
 export interface CalendlyMeeting {
@@ -11,22 +11,13 @@ export interface CalendlyMeeting {
   description: string | null
 }
 
+// No date → the user's today in `tz` (not UTC's today).
 function dayStart(dateStr: string | undefined, tz: string): Date {
-  if (!dateStr) {
-    const now = new Date()
-    const todayStr = `${now.getUTCFullYear()}-${pad2(now.getUTCMonth() + 1)}-${pad2(now.getUTCDate())}`
-    return localMidnightUtc(todayStr, tz)
-  }
-  return localMidnightUtc(dateStr, tz)
+  return localMidnightUtc(dateStr ?? todayInTz(tz), tz)
 }
 
 function dayAfter(dateStr: string | undefined, tz: string): Date {
-  if (!dateStr) {
-    const now = new Date()
-    const todayStr = `${now.getUTCFullYear()}-${pad2(now.getUTCMonth() + 1)}-${pad2(now.getUTCDate())}`
-    return localMidnightUtc(addOneDay(todayStr), tz)
-  }
-  return localMidnightUtc(addOneDay(dateStr), tz)
+  return localMidnightUtc(addOneDay(dateStr ?? todayInTz(tz)), tz)
 }
 
 function pad2(n: number): string {

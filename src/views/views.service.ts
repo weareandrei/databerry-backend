@@ -2,6 +2,8 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { PosthogLifecycleService } from '../posthog/lifecycle/hog-function'
 import { OwnershipService } from '../common/ownership.service'
+import { todayInTz } from '../common/tz'
+import { UserTimezoneService } from '../common/user-timezone.service'
 import { ViewsRepository } from './views.repository'
 
 /**
@@ -52,6 +54,7 @@ export class ViewsService {
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly posthogLifecycleService: PosthogLifecycleService,
     private readonly ownership: OwnershipService,
+    private readonly userTimezone: UserTimezoneService,
   ) {}
 
   async getViewsByFolder(folderId: string, userId: string, dateFrom?: string, dateTo?: string) {
@@ -411,11 +414,12 @@ export class ViewsService {
   }
 
   // Shared by StripeManualService, CalendlyService, GoogleAnalyticsService, PosthogViewsService
-  // Upserts the value for a view on the given date (defaults to today) and clears needs_sync.
+  // Upserts the value for a view on the given date and clears needs_sync. Every
+  // caller passes the request's `from` date (a date in the user's tz); when
+  // omitted we default to today in the view owner's stored timezone
+  // (user_settings.timezone, else UTC) — not UTC's today.
   // Uses insert-then-update-on-conflict to be safe against concurrent calls.
   async upsertValue(connectionId: string, viewType: string, value: string, date?: string): Promise<void> {
-    const targetDate = date ?? new Date().toISOString().split('T')[0]
-
     const { data: view } = await this.viewsRepository.findIdByConnectionAndType(
       connectionId,
       viewType,
@@ -425,6 +429,9 @@ export class ViewsService {
       this.logger.warn(`  ⚠ No view found for connectionId=${connectionId} type=${viewType}`)
       return
     }
+
+    const targetDate =
+      date ?? todayInTz(await this.userTimezone.forUser(view.user_id as string | null))
 
     const viewId = view.id as string
     const { error } = await this.viewsRepository.insertValue({

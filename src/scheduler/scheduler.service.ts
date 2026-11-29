@@ -7,6 +7,8 @@ import { ViewsRepository } from '../views/views.repository'
 import { PosthogCredentialsService } from '../posthog/connection/credentials'
 import { PosthogApiClient } from '../posthog/posthog-api.client'
 import { fetchAccountCharges, getConnectionProductFilter, getStripeAccountIdForConnection } from '../stripe/views/storage-queries'
+import { addDaysToDateStr, todayInTz } from '../common/tz'
+import { UserTimezoneService } from '../common/user-timezone.service'
 
 interface PendingRow {
   id: string
@@ -16,6 +18,7 @@ interface PendingRow {
     type: string
     connection_id: string
     config: Record<string, unknown>
+    user_id: string | null
     connections: {
       type: string
     }
@@ -32,20 +35,21 @@ export class SchedulerService {
     private readonly supabaseService: SupabaseService,
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly stripeRepository: StripeRepository,
+    private readonly userTimezone: UserTimezoneService,
   ) {}
 
   @Cron('0 */30 * * * *')
   async syncPendingViews(): Promise<void> {
-    const today = new Date().toISOString().split('T')[0]
-    const yesterdayDate = new Date(Date.now() - 86_400_000)
-    const yesterday = yesterdayDate.toISOString().split('T')[0]
+    // `views_values.created_at` dates are stamped in each view owner's
+    // timezone (user_settings.timezone, else UTC), and a cron has no single
+    // "today". The user's today/yesterday always falls within UTC
+    // [today-2, today+1] (offsets span UTC-12..UTC+14), so query that window.
+    const utcToday = todayInTz('UTC')
+    const dates = [-2, -1, 0, 1].map(n => addDaysToDateStr(utcToday, n))
 
-    this.logger.log(`\n  ► syncPendingViews  dates=[${yesterday}, ${today}]`)
+    this.logger.log(`\n  ► syncPendingViews  dates=[${dates.join(', ')}]`)
 
-    const { data: rows, error } = await this.viewsRepository.findPendingSyncRows([
-      today,
-      yesterday,
-    ])
+    const { data: rows, error } = await this.viewsRepository.findPendingSyncRows(dates)
 
     if (error) {
       this.logger.error(`  ✗ Failed to query pending rows\n  ${error.message}`)
@@ -104,7 +108,10 @@ export class SchedulerService {
 
     const client = new PosthogApiClient(ph)
     const safeEvent = eventName.replace(/'/g, "\\'")
-    const hogqlQuery = `SELECT count() FROM events WHERE event = '${safeEvent}' AND toDate(timestamp) = toDate('${row.created_at}')`
+    // The row's date is a calendar day in the owner's tz, so count that
+    // local day — `toDate(timestamp)` alone is the UTC day.
+    const tz = await this.userTimezone.forUser(row.views.user_id)
+    const hogqlQuery = `SELECT count() FROM events WHERE event = '${safeEvent}' AND toDate(toTimeZone(timestamp, '${tz}')) = toDate('${row.created_at}')`
 
     try {
       const json = (await client.queryHogql(hogqlQuery)) as { results?: [[number]] }
@@ -128,12 +135,15 @@ export class SchedulerService {
       connectionId,
     )
     const date = row.created_at
+    // Same local-day boundaries the dashboard uses (owner's stored tz).
+    const tz = await this.userTimezone.forUser(row.views.user_id)
     const { rows: charges } = await fetchAccountCharges(
       this.stripeRepository,
       accountId,
       date,
       date,
       productFilter,
+      tz,
     )
 
     const total = charges.reduce((sum, c) => sum + c.amount, 0)

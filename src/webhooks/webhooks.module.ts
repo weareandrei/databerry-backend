@@ -6,6 +6,7 @@ import { ViewsRepository } from '../views/views.repository'
 import { StripeWebhookModule } from '../stripe/webhook/webhook.module'
 import { PosthogWebhookModule } from '../posthog/webhook/webhook.module'
 import { StripeEventLedger } from '../common/stripe-event-ledger.service'
+import { UserTimezoneService } from '../common/user-timezone.service'
 
 @Module({
   imports: [StripeWebhookModule, PosthogWebhookModule],
@@ -15,6 +16,7 @@ import { StripeEventLedger } from '../common/stripe-event-ledger.service'
     ViewsRepository,
     CustomWebhookService,
     StripeEventLedger,
+    UserTimezoneService,
   ],
 })
 export class WebhooksModule {}
