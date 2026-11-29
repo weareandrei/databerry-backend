@@ -1,7 +1,7 @@
 import { Logger } from '@nestjs/common'
 import {
   escapeDateLiteral,
-  escapeStringLiteral,
+  HOGQL_MAX_GROUP_ROWS,
   tzDateBucket,
 } from './hogql-utils'
 import { PosthogApiClient } from '../../posthog-api.client'
@@ -61,10 +61,14 @@ export function buildRetentionHogql(
   config: RetentionConfig,
   dateTo: string,
   tz: string = 'UTC',
-): { cohortQuery: string; returnsQuery: string } {
-  const safeStart = escapeStringLiteral(config.startEvent)
-  const safeReturn = escapeStringLiteral(config.returnEvent)
-  const safeTo = escapeDateLiteral(dateTo)
+): { cohortQuery: string; returnsQuery: string; values: Record<string, string> } {
+  // User-controlled values travel as placeholders: {startEvent},
+  // {returnEvent}, {dateTo}. Both queries share the same `values`.
+  const values = {
+    startEvent: config.startEvent,
+    returnEvent: config.returnEvent,
+    dateTo: escapeDateLiteral(dateTo),
+  }
   const period = config.period
   const cohortCount = Math.max(1, Math.min(60, Math.floor(config.cohortCount)))
   const retentionPeriods = Math.max(1, Math.min(60, Math.floor(config.retentionPeriods)))
@@ -91,7 +95,7 @@ export function buildRetentionHogql(
   // CTE 1 — cohort: each user's *first* startEvent bucket.
   // We restrict to events at or before `dateTo` (no future events) and
   // within the lookback so we don't scan all-time data.
-  const cohortQuery = `SELECT person_id, min(${bucketExpr}) AS cohort_start FROM events WHERE event = '${safeStart}' AND ${tzDate} >= toDate('${safeTo}') - INTERVAL ${cohortLookback} ${intervalUnit} AND ${tzDate} <= toDate('${safeTo}') GROUP BY person_id`
+  const cohortQuery = `SELECT person_id, min(${bucketExpr}) AS cohort_start FROM events WHERE event = {startEvent} AND ${tzDate} >= toDate({dateTo}) - INTERVAL ${cohortLookback} ${intervalUnit} AND ${tzDate} <= toDate({dateTo}) GROUP BY person_id`
 
   // CTE 2 — returns: distinct users per (cohort, period-offset).
   // We join the cohort table to the returns event stream, compute the
@@ -103,9 +107,9 @@ export function buildRetentionHogql(
   // because HogQL's `WITH` support is patchy; inlined subqueries are the
   // safest cross-version pattern. Same trick `sources.ts` uses elsewhere.
   const diffUnit = period === 'week' ? 'week' : 'day'
-  const returnsQuery = `SELECT c.cohort_start AS cohort_start, dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) AS period_offset, count(DISTINCT e.person_id) AS retained FROM events AS e INNER JOIN (${cohortQuery}) AS c ON e.person_id = c.person_id WHERE e.event = '${safeReturn}' AND ${tzDateE} >= c.cohort_start AND ${tzDateE} <= toDate('${safeTo}') AND dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) >= 0 AND dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) < ${retentionPeriods} GROUP BY cohort_start, period_offset ORDER BY cohort_start, period_offset`
+  const returnsQuery = `SELECT c.cohort_start AS cohort_start, dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) AS period_offset, count(DISTINCT e.person_id) AS retained FROM events AS e INNER JOIN (${cohortQuery}) AS c ON e.person_id = c.person_id WHERE e.event = {returnEvent} AND ${tzDateE} >= c.cohort_start AND ${tzDateE} <= toDate({dateTo}) AND dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) >= 0 AND dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) < ${retentionPeriods} GROUP BY cohort_start, period_offset ORDER BY cohort_start DESC, period_offset LIMIT ${HOGQL_MAX_GROUP_ROWS}`
 
-  return { cohortQuery, returnsQuery }
+  return { cohortQuery, returnsQuery, values }
 }
 
 interface CohortSizeRow {
@@ -129,34 +133,41 @@ export async function fetchPosthogRetention(
   logger: Logger,
   tz: string = 'UTC',
 ): Promise<{ cohorts: RetentionRow[]; periodLabel: RetentionPeriod }> {
-  const { cohortQuery, returnsQuery } = buildRetentionHogql(config, dateTo, tz)
+  const { cohortQuery, returnsQuery, values } = buildRetentionHogql(config, dateTo, tz)
 
   // Cohort sizes. We wrap the inline cohort CTE in an outer aggregate.
-  const sizesHogql = `SELECT cohort_start, count(DISTINCT person_id) FROM (${cohortQuery}) GROUP BY cohort_start ORDER BY cohort_start`
-  logger.log(`  → posthog retention sizes HogQL: ${sizesHogql}`)
+  // Up to cohortCount + retentionPeriods (≤ 120) rows — over PostHog's
+  // default 100-row cap — so LIMIT explicitly, newest first, and restore
+  // chronological order below.
+  const sizesHogql = `SELECT cohort_start, count(DISTINCT person_id) FROM (${cohortQuery}) GROUP BY cohort_start ORDER BY cohort_start DESC LIMIT ${HOGQL_MAX_GROUP_ROWS}`
+  logger.debug(`  → posthog retention sizes HogQL: ${sizesHogql}`)
 
   let sizesJson: { results?: [string, number | string][] }
   try {
-    sizesJson = (await client.queryHogql(sizesHogql)) as { results?: [string, number | string][] }
+    sizesJson = (await client.queryHogql(sizesHogql, values)) as {
+      results?: [string, number | string][]
+    }
   } catch (err) {
     logger.error(`PostHog retention cohort-sizes failed: ${String(err)}`)
     return { cohorts: [], periodLabel: config.period }
   }
 
-  const cohortSizes: CohortSizeRow[] = (sizesJson.results ?? []).map(([d, n]) => ({
-    cohortStart: String(d ?? ''),
-    size: Number(n) || 0,
-  }))
+  const cohortSizes: CohortSizeRow[] = (sizesJson.results ?? [])
+    .map(([d, n]) => ({
+      cohortStart: String(d ?? ''),
+      size: Number(n) || 0,
+    }))
+    .reverse()
 
   if (cohortSizes.length === 0) {
     return { cohorts: [], periodLabel: config.period }
   }
 
   // Returns matrix.
-  logger.log(`  → posthog retention returns HogQL: ${returnsQuery}`)
+  logger.debug(`  → posthog retention returns HogQL: ${returnsQuery}`)
   let returnsJson: { results?: [string, number | string, number | string][] }
   try {
-    returnsJson = (await client.queryHogql(returnsQuery)) as {
+    returnsJson = (await client.queryHogql(returnsQuery, values)) as {
       results?: [string, number | string, number | string][]
     }
   } catch (err) {

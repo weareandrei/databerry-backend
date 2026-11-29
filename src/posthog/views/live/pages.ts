@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common'
-import { escapeDateLiteral, tzDateBucket } from './hogql-utils'
+import { dateRangeValues, tzDateRangeCondition } from './hogql-utils'
 import { PosthogApiClient } from '../../posthog-api.client'
 
 export interface PosthogPageRow {
@@ -33,17 +33,14 @@ export async function fetchPosthogPagesList(
   logger: Logger,
   tz: string = 'UTC',
 ): Promise<PosthogPageRow[]> {
-  const safeFrom = escapeDateLiteral(dateFrom)
-  const safeTo = escapeDateLiteral(dateTo)
   const safeLimit = Math.max(1, Math.min(250, Math.floor(limit)))
-  const tzDate = tzDateBucket(tz)
 
   // Parens around BETWEEN are load-bearing — see
   // fetchPosthogSourcesByBucket for the precedence bug story.
-  const hogql = `SELECT properties.$pathname AS path, count() AS pageviews, count(DISTINCT person_id) AS visitors FROM events WHERE event = '$pageview' AND properties.$pathname IS NOT NULL AND properties.$pathname != '' AND (${tzDate} BETWEEN toDate('${safeFrom}') AND toDate('${safeTo}')) GROUP BY path ORDER BY pageviews DESC LIMIT ${safeLimit}`
+  const hogql = `SELECT properties.$pathname AS path, count() AS pageviews, count(DISTINCT person_id) AS visitors FROM events WHERE event = '$pageview' AND properties.$pathname IS NOT NULL AND properties.$pathname != '' AND ${tzDateRangeCondition(tz)} GROUP BY path ORDER BY pageviews DESC LIMIT ${safeLimit}`
 
   try {
-    const json = (await client.queryHogql(hogql)) as {
+    const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
       results?: [string | null, number | string, number | string][]
     }
 

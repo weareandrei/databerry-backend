@@ -6,6 +6,7 @@ import { StripeRepository } from '../stripe/stripe.repository'
 import { ViewsRepository } from '../views/views.repository'
 import { PosthogCredentialsService } from '../posthog/connection/credentials'
 import { PosthogApiClient } from '../posthog/posthog-api.client'
+import { dateRangeValues, tzDateRangeCondition } from '../posthog/views/live/hogql-utils'
 import { fetchAccountCharges, getConnectionProductFilter, getStripeAccountIdForConnection } from '../stripe/views/storage-queries'
 import { addDaysToDateStr, todayInTz } from '../common/tz'
 import { UserTimezoneService } from '../common/user-timezone.service'
@@ -107,14 +108,18 @@ export class SchedulerService {
     if (!ph) throw new Error(`PostHog credentials not found for connection ${connectionId}`)
 
     const client = new PosthogApiClient(ph)
-    const safeEvent = eventName.replace(/'/g, "\\'")
     // The row's date is a calendar day in the owner's tz, so count that
-    // local day — `toDate(timestamp)` alone is the UTC day.
+    // local day — `toDate(timestamp)` alone is the UTC day. Event name and
+    // date are placeholders; the tz is validated by UserTimezoneService.
     const tz = await this.userTimezone.forUser(row.views.user_id)
-    const hogqlQuery = `SELECT count() FROM events WHERE event = '${safeEvent}' AND toDate(toTimeZone(timestamp, '${tz}')) = toDate('${row.created_at}')`
+    const day = String(row.created_at).slice(0, 10)
+    const hogqlQuery = `SELECT count() FROM events WHERE event = {eventName} AND ${tzDateRangeCondition(tz)}`
 
     try {
-      const json = (await client.queryHogql(hogqlQuery)) as { results?: [[number]] }
+      const json = (await client.queryHogql(hogqlQuery, {
+        eventName,
+        ...dateRangeValues(day, day),
+      })) as { results?: [[number]] }
       return String(json.results?.[0]?.[0] ?? 0)
     } catch (err) {
       throw new Error(`PostHog query API: ${String(err)}`)

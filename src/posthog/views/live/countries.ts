@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common'
-import { escapeDateLiteral, tzDateBucket } from './hogql-utils'
+import { dateRangeValues, tzDateRangeCondition } from './hogql-utils'
 import { PosthogApiClient } from '../../posthog-api.client'
 
 export interface PosthogCountryRow {
@@ -40,10 +40,7 @@ export async function fetchPosthogCountriesList(
   logger: Logger,
   tz: string = 'UTC',
 ): Promise<PosthogCountryRow[]> {
-  const safeFrom = escapeDateLiteral(dateFrom)
-  const safeTo = escapeDateLiteral(dateTo)
   const safeLimit = Math.max(1, Math.min(250, Math.floor(limit)))
-  const tzDate = tzDateBucket(tz)
 
   // GROUP BY on the property reference itself; `any(...)` on the
   // country *name* because it's denormalised per-event and we just
@@ -54,10 +51,10 @@ export async function fetchPosthogCountriesList(
   // `person_id` (not distinct_id): the merged person identity, so a
   // visitor who later identifies counts ONCE — same visitors
   // definition as the chart, sources, and pages queries.
-  const hogql = `SELECT properties.$geoip_country_code AS country_code, any(properties.$geoip_country_name) AS country_name, count(DISTINCT person_id) AS visitors FROM events WHERE event = '$pageview' AND properties.$geoip_country_code IS NOT NULL AND properties.$geoip_country_code != '' AND (${tzDate} BETWEEN toDate('${safeFrom}') AND toDate('${safeTo}')) GROUP BY properties.$geoip_country_code ORDER BY visitors DESC LIMIT ${safeLimit}`
+  const hogql = `SELECT properties.$geoip_country_code AS country_code, any(properties.$geoip_country_name) AS country_name, count(DISTINCT person_id) AS visitors FROM events WHERE event = '$pageview' AND properties.$geoip_country_code IS NOT NULL AND properties.$geoip_country_code != '' AND ${tzDateRangeCondition(tz)} GROUP BY properties.$geoip_country_code ORDER BY visitors DESC LIMIT ${safeLimit}`
 
   try {
-    const json = (await client.queryHogql(hogql)) as {
+    const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
       results?: [string | null, string | null, number | string][]
     }
 

@@ -104,9 +104,18 @@ export class PosthogApiClient {
     })
   }
 
-  async queryHogql(hogql: string): Promise<HogqlQueryResult> {
+  /**
+   * Run a HogQL query. Put every user-controlled value (event names,
+   * paths, dates…) in `values` and reference it as `{name}` in the query —
+   * PostHog substitutes it as a typed constant, so it can never break out
+   * of the query. See `posthog/QUERYING.md` for the rest of the rules
+   * (aggregate in PostHog, explicit LIMIT, bounded time range).
+   */
+  async queryHogql(hogql: string, values?: Record<string, unknown>): Promise<HogqlQueryResult> {
     return this.postJson<HogqlQueryResult>('/query/', {
-      query: { kind: 'HogQLQuery', query: hogql },
+      query: values
+        ? { kind: 'HogQLQuery', query: hogql, values }
+        : { kind: 'HogQLQuery', query: hogql },
     })
   }
 
@@ -123,12 +132,24 @@ export class PosthogApiClient {
     return this.getJson(`/events/?limit=${limit}${after}`)
   }
 
+  /**
+   * One page of persons. `next` is a `next` value from a previous page (or a
+   * persisted cursor): only its path + query are used, re-rooted on the
+   * configured host, so the API key is never sent to a host taken from a
+   * response body or the DB.
+   */
   async getPersonsPage(
-    nextUrl?: string | null,
+    next?: string | null,
     limit = 100,
   ): Promise<PosthogPaginatedResult<PosthogPersonRow>> {
-    const url = nextUrl ?? this.projectUrl(`/persons/?limit=${limit}`)
+    const url = next ? this.rerootOnHost(next) : this.projectUrl(`/persons/?limit=${limit}`)
     return this.requestJson<PosthogPaginatedResult<PosthogPersonRow>>(url)
+  }
+
+  /** `https://other/api/x?y` (or `/api/x?y`) → `<configured host>/api/x?y`. */
+  rerootOnHost(urlOrPath: string): string {
+    const u = new URL(urlOrPath, 'http://placeholder.invalid')
+    return `${this.credentials.host.replace(/\/$/, '')}${u.pathname}${u.search}`
   }
 
   async createHogFunction(payload: unknown): Promise<{ id: string }> {

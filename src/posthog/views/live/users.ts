@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common'
-import { escapeDateLiteral, POSTHOG_SOURCE_EXPR, tzDateBucket } from './hogql-utils'
+import { dateRangeValues, POSTHOG_SOURCE_EXPR, tzDateRangeCondition } from './hogql-utils'
 import { PosthogApiClient } from '../../posthog-api.client'
 
 export interface PosthogUserRow {
@@ -47,10 +47,7 @@ export async function fetchPosthogUsersList(
   logger: Logger,
   tz: string = 'UTC',
 ): Promise<PosthogUserRow[]> {
-  const safeFrom = escapeDateLiteral(dateFrom)
-  const safeTo = escapeDateLiteral(dateTo)
   const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)))
-  const tzDate = tzDateBucket(tz)
 
   // Parens around BETWEEN are load-bearing — see fetchPosthogSourcesByBucket
   // for the precedence-bug story. `tzDateBucket` handles the `toDate` +
@@ -67,10 +64,10 @@ export async function fetchPosthogUsersList(
   // Product Hunt visitor reads "ProductHunt" here too, not "direct".
   // The wrapped expression is per-user-stable (all `$initial_*`), so
   // `any` just picks that stable value.
-  const hogql = `SELECT distinct_id, any(${POSTHOG_SOURCE_EXPR}) AS src, dateDiff('second', min(timestamp), max(timestamp)) AS session_sec, max(timestamp) AS last_seen, any(properties.$geoip_country_code) AS country_code, any(properties.$geoip_country_name) AS country_name, any(properties.$geoip_city_name) AS city, count(distinct properties.$session_id) AS session_count FROM events WHERE event = '$pageview' AND (${tzDate} BETWEEN toDate('${safeFrom}') AND toDate('${safeTo}')) GROUP BY distinct_id ORDER BY last_seen DESC LIMIT ${safeLimit}`
+  const hogql = `SELECT distinct_id, any(${POSTHOG_SOURCE_EXPR}) AS src, dateDiff('second', min(timestamp), max(timestamp)) AS session_sec, max(timestamp) AS last_seen, any(properties.$geoip_country_code) AS country_code, any(properties.$geoip_country_name) AS country_name, any(properties.$geoip_city_name) AS city, count(distinct properties.$session_id) AS session_count FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY distinct_id ORDER BY last_seen DESC LIMIT ${safeLimit}`
 
   try {
-    const json = (await client.queryHogql(hogql)) as {
+    const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
       results?: [
         string,
         string | null,

@@ -5,6 +5,7 @@ import { PeopleEventsService, type ObservedEvent } from '../people-events.servic
 import { PeopleSyncStatus } from '../sync-status'
 import { getPosthogCredentials, PosthogCredentialsService } from '../../posthog/connection/credentials'
 import { PosthogApiClient } from '../../posthog/posthog-api.client'
+import { parsePersonsCursor, serializePersonsCursor } from './posthog-persons-cursor'
 
 /**
  * PostHog → people sync. Pulls every person from a PostHog project and feeds each into the
@@ -59,10 +60,17 @@ export class PosthogSync {
 
     let processed = 0 // SUCCESSFUL upserts (not attempts)
     let firstError: string | null = null
-    // PostHog paginates with a fully-formed `next` URL. Start at the
-    // persons endpoint; follow `next` until exhausted or the page cap.
-    let nextUrl: string | null = null
-    const MAX_PAGES = 100 // 100 × 100 = 10k persons per run; re-runs continue.
+    // PostHog paginates with a fully-formed `next` URL. A run follows
+    // `next` for at most MAX_PAGES pages (100 × 100 = 10k persons); if the
+    // scan isn't finished, the `next` position is persisted in
+    // `connection_sync_state.cursor` and the following run resumes from it
+    // instead of re-reading the first 10k persons forever. Once a scan
+    // reaches the end the cursor is cleared, so the next run starts a fresh
+    // pass (picking up new persons and changed properties).
+    const MAX_PAGES = 100
+    const resumeFrom = await this.readPersonsCursor(connectionId, projectId, userId)
+    let nextUrl: string | null = resumeFrom
+    let scanComplete = false
 
     // TRUE last-activity per distinct_id, in ONE HogQL pass (mirrors the
     // Users view's `max(timestamp)` pattern). This is what fixes "last
@@ -77,10 +85,26 @@ export class PosthogSync {
       this.logger.warn(`PostHog last-seen query failed; using first-seen: ${detail}`)
     }
 
-    for (let page = 0; page < MAX_PAGES && (page === 0 || nextUrl); page++) {
-      const json = await client.getPersonsPage(nextUrl)
+    for (let page = 0; page < MAX_PAGES; page++) {
+      let json: Awaited<ReturnType<PosthogApiClient['getPersonsPage']>>
+      try {
+        json = await client.getPersonsPage(nextUrl)
+      } catch (err) {
+        // A saved cursor can go stale (PostHog cursors expire). Restart the
+        // scan from the top once rather than failing the whole sync.
+        if (page === 0 && resumeFrom) {
+          this.logger.warn(`PostHog persons cursor rejected, restarting scan: ${String(err).slice(0, 200)}`)
+          nextUrl = null
+          json = await client.getPersonsPage(null)
+        } else {
+          throw err
+        }
+      }
       const persons = json.results ?? []
-      if (persons.length === 0) break
+      if (persons.length === 0) {
+        scanComplete = true
+        break
+      }
 
       for (const person of persons) {
         try {
@@ -94,6 +118,10 @@ export class PosthogSync {
       }
 
       nextUrl = json.next ?? null
+      if (!nextUrl) {
+        scanComplete = true
+        break
+      }
     }
 
     // Attempted persons but NONE succeeded → systemic failure (missing
@@ -118,7 +146,13 @@ export class PosthogSync {
       this.logger.warn(`PostHog event sync failed for ${connectionId}: ${detail}`)
     }
 
-    await this.markSynced(connectionId, projectId, userId, newWatermark)
+    await this.markSynced(
+      connectionId,
+      projectId,
+      userId,
+      newWatermark,
+      scanComplete ? null : nextUrl,
+    )
     this.logger.log(
       `PostHog people sync done  connection=${connectionId} project=${projectId} persons=${processed}`,
     )
@@ -244,6 +278,26 @@ export class PosthogSync {
     return maxIso
   }
 
+  /**
+   * Where the previous run's persons scan stopped (a `next` URL), or null
+   * to start from the top. Stored as JSON in `connection_sync_state.cursor`
+   * together with the project it was scanning for — a cursor from a
+   * different project (connection moved) is ignored. Unreadable / corrupt
+   * → null (start over), never an error.
+   */
+  private async readPersonsCursor(
+    connectionId: string,
+    projectId: string,
+    userId: string,
+  ): Promise<string | null> {
+    const { data, error } = await this.peopleRepository.findSyncCursor(connectionId, userId)
+    if (error) {
+      this.logger.warn(`Could not read PostHog persons cursor for ${connectionId}: ${error.message}`)
+      return null
+    }
+    return parsePersonsCursor((data as { cursor?: string | null } | null)?.cursor, projectId)
+  }
+
   /** The watermark — timestamp of the latest event we've ingested for
    *  this connection. Null on the first sync. */
   private async readWatermark(connectionId: string, userId: string): Promise<string | null> {
@@ -288,16 +342,23 @@ export class PosthogSync {
   /**
    * TRUE last-activity time per distinct_id, in ONE HogQL pass (mirrors
    * the Users view's `max(timestamp)` query). Bounded to the last 365
-   * days so the aggregation stays cheap on large projects — a person
-   * with no activity in a year just falls back to first-seen.
+   * days and the `LAST_SEEN_LIMIT` most recently active ids so the
+   * aggregation and the response stay bounded on large projects — anyone
+   * outside that just falls back to first-seen.
    *
    * Returns Map<distinct_id, ISO-8601 UTC>, timestamps normalised to a
    * single canonical form so downstream comparisons are reliable.
    */
   private async fetchLastSeenByDistinctId(client: PosthogApiClient): Promise<Map<string, string>> {
+    // GROUP BY distinct_id has one row per id ever seen in the window —
+    // unbounded on large projects, and PostHog silently capped it at 100
+    // rows without a LIMIT. Take the most recently active ids first so the
+    // people whose "last seen" actually moves are the ones covered; anyone
+    // outside the cap falls back to first-seen, as before.
     const hogql =
       'SELECT distinct_id, max(timestamp) AS last_seen FROM events ' +
-      'WHERE timestamp > now() - INTERVAL 365 DAY GROUP BY distinct_id'
+      'WHERE timestamp > now() - INTERVAL 365 DAY GROUP BY distinct_id ' +
+      `ORDER BY last_seen DESC LIMIT ${LAST_SEEN_LIMIT}`
     let json: { results?: [string, string][] }
     try {
       json = (await client.queryHogql(hogql)) as { results?: [string, string][] }
@@ -323,10 +384,13 @@ export class PosthogSync {
     client: PosthogApiClient,
     watermark: string | null,
   ): Promise<(ObservedEvent & { distinctId: string })[]> {
-    // Watermark → epoch seconds (timezone-proof); first run → last 90 days.
-    const since = watermark
-      ? `timestamp >= fromUnixTimestamp(${Math.floor(new Date(watermark).getTime() / 1000)})`
-      : 'timestamp >= now() - INTERVAL 90 DAY'
+    // Watermark → epoch seconds (timezone-proof, passed as a placeholder);
+    // first run → last 90 days.
+    const sinceUnix = watermark ? Math.floor(new Date(watermark).getTime() / 1000) : null
+    const since =
+      sinceUnix != null && Number.isFinite(sinceUnix)
+        ? 'timestamp >= fromUnixTimestamp({sinceUnix})'
+        : 'timestamp >= now() - INTERVAL 90 DAY'
     const hogql =
       'SELECT distinct_id, toString(uuid), event, timestamp, ' +
       'properties.$pathname, properties.$current_url, properties.$el_text, ' +
@@ -337,7 +401,10 @@ export class PosthogSync {
 
     let json: { results?: unknown[][] }
     try {
-      json = (await client.queryHogql(hogql)) as { results?: unknown[][] }
+      json = (await client.queryHogql(
+        hogql,
+        sinceUnix != null && Number.isFinite(sinceUnix) ? { sinceUnix } : undefined,
+      )) as { results?: unknown[][] }
     } catch (err) {
       throw new Error(`PostHog events query: ${String(err).slice(0, 200)}`)
     }
@@ -396,18 +463,19 @@ export class PosthogSync {
     projectId: string,
     userId: string,
     lastEventAt: string | null,
+    personsNext: string | null,
   ): Promise<void> {
     const payload: Record<string, unknown> = {
       connection_id: connectionId,
       project_id: projectId,
       user_id: userId,
       last_synced_at: new Date().toISOString(),
-      // Always `Initialized` (never `Backfilling`): PostHog's person scan
-      // re-pages from the top each run rather than resuming a cursor, so
-      // re-triggering wouldn't advance a capped scan — events stay
-      // incremental via the `last_event_at` watermark instead.
-      last_status: PeopleSyncStatus.Initialized,
+      // `Backfilling` while the persons scan has a saved cursor — re-
+      // triggering resumes it and makes forward progress (the contract in
+      // sync-status.ts). `Initialized` once a scan reached the end.
+      last_status: personsNext ? PeopleSyncStatus.Backfilling : PeopleSyncStatus.Initialized,
       last_error: null,
+      cursor: personsNext ? serializePersonsCursor(personsNext, projectId) : null,
     }
     // Only advance the watermark when we actually ingested newer events —
     // omitting the column leaves the existing value untouched.
@@ -419,6 +487,9 @@ export class PosthogSync {
     }
   }
 }
+
+/** Ceiling for the bulk last-seen query (see `fetchLastSeenByDistinctId`). */
+const LAST_SEEN_LIMIT = 25000
 
 /**
  * Person-timeline ingest policy for PostHog events.

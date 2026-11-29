@@ -8,9 +8,10 @@ import { ConnectionsRepository } from '../../connections/connections.repository'
 import { ConnectionMissingException } from '../../common/integration-errors'
 import { buildViewFetchContext } from '../../common/view-fetch-context'
 import {
-  escapeDateLiteral,
-  escapeStringLiteral,
+  dateRangeValues,
+  HOGQL_MAX_GROUP_ROWS,
   tzDateBucket,
+  tzDateRangeCondition,
   tzWrappedTimestamp,
 } from './live/hogql-utils'
 import { getPosthogCredentials, PosthogCredentialsService } from '../connection/credentials'
@@ -291,20 +292,18 @@ export class PosthogViewsService {
       return { value: '0' }
     }
 
-    const safeEvent = escapeStringLiteral(eventName)
-    const safeFrom = escapeDateLiteral(from)
-    const safeTo = escapeDateLiteral(to)
-    // Parens around BETWEEN are load-bearing — HogQL's AND binds tighter
-    // than BETWEEN, so without them the parser reads
-    // `(event = X AND toDate(timestamp)) BETWEEN …` and crashes on the
-    // string-AND-Date type mismatch. `tzDateBucket` returns the
-    // `toDate(toTimeZone(...))` chain HogQL needs.
-    const hogqlQuery = `SELECT count() FROM events WHERE event = '${safeEvent}' AND (${tzDateBucket(tzLit)} BETWEEN toDate('${safeFrom}') AND toDate('${safeTo}'))`
+    // Event name + dates travel as placeholders (`values`), never spliced
+    // into the query string. `tzDateRangeCondition` carries the
+    // load-bearing parens around BETWEEN.
+    const hogqlQuery = `SELECT count() FROM events WHERE event = {eventName} AND ${tzDateRangeCondition(tzLit)}`
 
     this.logger.debug(`PostHog HogQL: ${hogqlQuery}`)
 
     try {
-      const json = (await client.queryHogql(hogqlQuery)) as { results?: [[number]] }
+      const json = (await client.queryHogql(hogqlQuery, {
+        eventName,
+        ...dateRangeValues(from, to),
+      })) as { results?: [[number]] }
       const count = json.results?.[0]?.[0] ?? 0
       const value = String(count)
 
@@ -336,9 +335,8 @@ export class PosthogViewsService {
    *   - multi-day request  → one bucket per day, labelled by day-of-week
    *
    * Authentication: same ownership check as `fetchLiveValue` via
-   * `loadViewAndCreds`. The HogQL is parameterised the same way, with
-   * `escapeStringLiteral` / `escapeDateLiteral` to keep the same SQLi
-   * defenses as the live-value path.
+   * `loadViewAndCreds`. The HogQL uses `{placeholders}` for the event name
+   * and dates, same as the live-value path.
    */
   async fetchChartData(
     connectionId: string,
@@ -361,10 +359,6 @@ export class PosthogViewsService {
       return { points: [] }
     }
 
-    const safeEvent = escapeStringLiteral(eventName)
-    const safeFrom = escapeDateLiteral(from)
-    const safeTo = escapeDateLiteral(to)
-
     // For a single-day request we bucket by hour; for ranges, by day. The
     // bucket dimension stays inside the WHERE-filtered subquery so we don't
     // pull non-matching events into the timezone-bucketing math.
@@ -380,17 +374,24 @@ export class PosthogViewsService {
     const bucketExpr = isSingleDay
       ? `toHour(${tzWrappedTimestamp(tzLit)})`
       : tzDateBucket(tzLit)
+    //
+    // One row per bucket: a range over ~100 days exceeds PostHog's default
+    // 100-row cap, so LIMIT explicitly and order newest first so a cap can
+    // only ever drop the oldest days (the bucketers below index by key, so
+    // row order doesn't matter to them).
     const hogqlQuery =
       `SELECT ${bucketExpr} AS b, count() ` +
-      `FROM events WHERE event = '${safeEvent}' AND ` +
-      `(${tzDateBucket(tzLit)} BETWEEN toDate('${safeFrom}') AND toDate('${safeTo}')) ` +
-      `GROUP BY b ORDER BY b`
+      `FROM events WHERE event = {eventName} AND ${tzDateRangeCondition(tzLit)} ` +
+      `GROUP BY b ORDER BY b DESC LIMIT ${HOGQL_MAX_GROUP_ROWS}`
 
     this.logger.debug(`PostHog HogQL: ${hogqlQuery}`)
 
     let json: { results?: [string | number, number][] }
     try {
-      json = (await client.queryHogql(hogqlQuery)) as { results?: [string | number, number][] }
+      json = (await client.queryHogql(hogqlQuery, {
+        eventName,
+        ...dateRangeValues(from, to),
+      })) as { results?: [string | number, number][] }
     } catch (err) {
       this.logger.error(`PostHog query API error: ${String(err)}`)
       throw new InternalServerErrorException(`PostHog query API error`)

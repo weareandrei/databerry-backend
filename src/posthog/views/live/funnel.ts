@@ -1,8 +1,7 @@
 import { Logger } from '@nestjs/common'
 import {
-  escapeDateLiteral,
-  escapeStringLiteral,
-  tzDateBucket,
+  dateRangeValues,
+  tzDateRangeCondition,
   tzWrappedTimestamp,
 } from './hogql-utils'
 import { PosthogApiClient } from '../../posthog-api.client'
@@ -60,24 +59,27 @@ export function buildFunnelHogql(
   dateFrom: string,
   dateTo: string,
   tz: string = 'UTC',
-): string {
-  const safeFrom = escapeDateLiteral(dateFrom)
-  const safeTo = escapeDateLiteral(dateTo)
+): { query: string; values: Record<string, string> } {
   const safeWindow = Math.max(1, Math.floor(conversionWindowSeconds))
+  // Step event names travel as `{step0}`, `{step1}`, … placeholders.
+  const values: Record<string, string> = { ...dateRangeValues(dateFrom, dateTo) }
   const stepConds = steps
-    .map(s => `event = '${escapeStringLiteral(s.eventName)}'`)
+    .map((s, i) => {
+      values[`step${i}`] = s.eventName
+      return `event = {step${i}}`
+    })
     .join(', ')
 
-  // Build once — interpolated in two places below.
   const tzTs = tzWrappedTimestamp(tz)
-  const tzDate = tzDateBucket(tz)
 
   // Parens around BETWEEN are load-bearing — HogQL's AND binds tighter
   // than BETWEEN, so without them the parser reads
   // `(event = X AND toDate(timestamp)) BETWEEN …` and crashes on the
   // string-AND-Date type mismatch. `toDateTime(...)` fixes windowFunnel's
-  // refusal of `DateTime64`.
-  return `SELECT step, count() FROM (SELECT person_id, windowFunnel(${safeWindow})(toDateTime(${tzTs}), ${stepConds}) AS step FROM events WHERE (${tzDate} BETWEEN toDate('${safeFrom}') AND toDate('${safeTo}')) GROUP BY person_id) WHERE step > 0 GROUP BY step ORDER BY step`
+  // refusal of `DateTime64`. The outer GROUP BY step returns ≤ steps.length
+  // rows, so PostHog's default LIMIT never truncates it.
+  const query = `SELECT step, count() FROM (SELECT person_id, windowFunnel(${safeWindow})(toDateTime(${tzTs}), ${stepConds}) AS step FROM events WHERE ${tzDateRangeCondition(tz)} GROUP BY person_id) WHERE step > 0 GROUP BY step ORDER BY step`
+  return { query, values }
 }
 
 /**
@@ -103,12 +105,12 @@ export async function fetchPosthogFunnel(
     return { steps: [] }
   }
 
-  const hogql = buildFunnelHogql(steps, conversionWindowSeconds, dateFrom, dateTo, tz)
-  logger.log(`  → posthog funnel HogQL: ${hogql}`)
+  const { query, values } = buildFunnelHogql(steps, conversionWindowSeconds, dateFrom, dateTo, tz)
+  logger.debug(`  → posthog funnel HogQL: ${query}`)
 
   let json: { results?: [number, number][] }
   try {
-    json = (await client.queryHogql(hogql)) as { results?: [number, number][] }
+    json = (await client.queryHogql(query, values)) as { results?: [number, number][] }
   } catch (err) {
     logger.error(`PostHog funnel query failed: ${String(err)}`)
     return { steps: [] }

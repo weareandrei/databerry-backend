@@ -2,43 +2,85 @@
  * Tiny utilities for safely composing HogQL strings.
  *
  * PostHog's HogQL is a subset of ClickHouse SQL with a few quirks
- * (single-arg `toDate`, `toTimeZone` is the canonical name, etc.). We
- * never run untrusted SQL — every value-tile builder lives in this
- * codebase — but we do interpolate user-provided strings (event names,
- * date strings, tz). These helpers centralise the escaping rules and
- * the "wrap timestamp in the user's tz before truncating" idiom that
- * appears in every HogQL builder.
+ * (single-arg `toDate`, `toTimeZone` is the canonical name, etc.).
  *
- * Lifted out of `funnel.ts` / `retention.ts` / `users.ts` / `sources.ts`
- * which previously each inlined the same `replace(/'/g, '')` + `tzLit`
- * recipe.
+ * User-controlled values (event names, paths, dates) go in the query's
+ * `values` map and are referenced as `{placeholder}` — see
+ * `PosthogApiClient.queryHogql` and `posthog/QUERYING.md`. The only thing
+ * still interpolated is the timezone (`toTimeZone` needs a constant), and
+ * that is reduced to `[A-Za-z0-9_/+-]` by `safeTzLiteral` first. The
+ * escape helpers below remain for the rare place a placeholder can't be
+ * used.
  */
 
 import { safeTzLiteral } from '../../../common/tz'
 
 /**
- * Strip single quotes from a date-like literal. Date strings come from
- * our own controllers and are pre-validated against the YYYY-MM-DD
- * shape, but we still scrub quotes defensively before injecting into a
- * literal — defense in depth.
- *
- * `'2024-01-15'` → stays `'2024-01-15'` (no quotes to strip)
- * `"2024'or'1=1"` → `2024or1=1` (any embedded quotes are removed)
+ * Safety net for queries that must return many grouped rows. PostHog
+ * applies a default LIMIT of 100 to any query without one (silently
+ * dropping the rest), so every GROUP BY needs an explicit LIMIT; this is
+ * the ceiling for queries whose natural size is "buckets × series".
+ */
+export const HOGQL_MAX_GROUP_ROWS = 10000
+
+/**
+ * Validate a date literal. Dates must be strict `YYYY-MM-DD` — anything
+ * else throws (callers validate at the controller via
+ * `buildViewFetchContext`, so this only fires on a programming error).
+ * Prefer passing dates as `{placeholders}`; this is for the places that
+ * can't.
  */
 export function escapeDateLiteral(s: string): string {
-  return s.replace(/'/g, '')
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    throw new Error(`Invalid date literal for HogQL: ${JSON.stringify(s).slice(0, 40)}`)
+  }
+  return s
 }
 
 /**
- * Escape a single-quoted HogQL string literal — backslash-escapes any
- * `'` so we can interpolate event names, source domains, etc. without
- * breaking the surrounding `'…'` quotes. Mirrors ClickHouse's own
- * single-quote escaping rule.
+ * Escape the body of a single-quoted HogQL string literal. Backslash is
+ * escaped FIRST (otherwise `\'` in the input would become `\\'`, i.e. an
+ * escaped backslash followed by a closing quote), then `'`. Prefer
+ * `{placeholders}`; this is for the places that can't.
  *
- * `O'Brien` → `O\'Brien`
+ * `O'Brien` → `O\'Brien`, `a\` → `a\\`
  */
 export function escapeStringLiteral(s: string): string {
-  return s.replace(/'/g, "\\'")
+  return s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+}
+
+/**
+ * `(toDate(toTimeZone(timestamp, tz)) BETWEEN toDate({dateFrom}) AND
+ * toDate({dateTo}))` — the bounded local-day range every events query
+ * uses. Pass `dateRangeValues(from, to)` in the query's `values`.
+ *
+ * The parens are load-bearing: HogQL binds AND tighter than BETWEEN, so
+ * without them `event = X AND toDate(…) BETWEEN …` parses as
+ * `(event = X AND toDate(…)) BETWEEN …` and fails on a type mismatch.
+ */
+export function tzDateRangeCondition(tz: string, column: string = 'timestamp'): string {
+  return `(${tzDateBucket(tz, column)} BETWEEN toDate({dateFrom}) AND toDate({dateTo}))`
+}
+
+/**
+ * Longest range an events query may scan. Every events query must be
+ * time-bounded (see QUERYING.md); this caps how wide a caller — the chat
+ * tools in particular, where the model picks the range — can make it.
+ */
+export const HOGQL_MAX_RANGE_DAYS = 731
+
+/**
+ * `values` for `tzDateRangeCondition` — validated `YYYY-MM-DD` strings,
+ * at most `HOGQL_MAX_RANGE_DAYS` apart. Throws otherwise.
+ */
+export function dateRangeValues(dateFrom: string, dateTo: string): { dateFrom: string; dateTo: string } {
+  const from = escapeDateLiteral(dateFrom)
+  const to = escapeDateLiteral(dateTo)
+  const days = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000
+  if (days > HOGQL_MAX_RANGE_DAYS) {
+    throw new Error(`Date range too long for a PostHog query (max ${HOGQL_MAX_RANGE_DAYS} days)`)
+  }
+  return { dateFrom: from, dateTo: to }
 }
 
 /**

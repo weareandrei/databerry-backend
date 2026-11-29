@@ -1,9 +1,10 @@
 import { Logger } from '@nestjs/common'
 import {
-  escapeDateLiteral,
-  escapeStringLiteral,
+  dateRangeValues,
+  HOGQL_MAX_GROUP_ROWS,
   POSTHOG_SOURCE_EXPR,
   tzDateBucket,
+  tzDateRangeCondition,
   tzWrappedTimestamp,
 } from './hogql-utils'
 import { PosthogApiClient } from '../../posthog-api.client'
@@ -86,11 +87,7 @@ export async function fetchPosthogSourcesByBucket(
   tz: string = 'UTC',
   metric: TrafficMetric = 'pageviews',
 ): Promise<SourceBucketRow[]> {
-  const tzDate = tzDateBucket(tz)
-  const timeExpr = granularity === 'hourly' ? hourBucketExpr(tz) : tzDate
-
-  const safeFrom = escapeDateLiteral(dateFrom)
-  const safeTo = escapeDateLiteral(dateTo)
+  const timeExpr = granularity === 'hourly' ? hourBucketExpr(tz) : tzDateBucket(tz)
 
   // `src` uses the shared first-touch attribution expression
   // (`POSTHOG_SOURCE_EXPR`: ref → utm_source → referring_domain) so this
@@ -105,10 +102,15 @@ export async function fetchPosthogSourcesByBucket(
   //
   // The BETWEEN bound also runs in `tz` (via the toTimeZone wrap inside
   // `tzDateBucket`) so a "today" range maps to the user's local day, not UTC.
-  const hogql = `SELECT ${timeExpr} AS bucket, ${POSTHOG_SOURCE_EXPR} AS src, ${AGG_EXPR[metric]} FROM events WHERE event = '$pageview' AND (${tzDate} BETWEEN toDate('${safeFrom}') AND toDate('${safeTo}')) GROUP BY bucket, src ORDER BY bucket`
+  //
+  // Size: buckets × distinct sources. PostHog would silently cap this at
+  // 100 rows without an explicit LIMIT; ordering newest bucket first (then
+  // biggest source) means that if the ceiling is ever hit, what's dropped
+  // is the oldest buckets' long tail — never the newest bars.
+  const hogql = `SELECT ${timeExpr} AS bucket, ${POSTHOG_SOURCE_EXPR} AS src, ${AGG_EXPR[metric]} AS n FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY bucket, src ORDER BY bucket DESC, n DESC LIMIT ${HOGQL_MAX_GROUP_ROWS}`
 
   try {
-    const json = (await client.queryHogql(hogql)) as {
+    const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
       results?: [unknown, string | null, number][]
     }
     const rows: SourceBucketRow[] = []
@@ -119,7 +121,8 @@ export async function fetchPosthogSourcesByBucket(
         value: Number(count) || 0,
       })
     }
-    return rows
+    // Callers expect chronological order (the query returns newest first).
+    return rows.reverse()
   } catch (err) {
     logger.error(`PostHog sources query failed: ${String(err)}`)
     return []
@@ -149,13 +152,12 @@ export async function fetchPosthogVisitorsTotal(
   logger: Logger,
   tz: string = 'UTC',
 ): Promise<number> {
-  const tzDate = tzDateBucket(tz)
-  const safeFrom = escapeDateLiteral(dateFrom)
-  const safeTo = escapeDateLiteral(dateTo)
-  const hogql = `SELECT count(DISTINCT person_id) FROM events WHERE event = '$pageview' AND (${tzDate} BETWEEN toDate('${safeFrom}') AND toDate('${safeTo}'))`
+  const hogql = `SELECT count(DISTINCT person_id) FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)}`
 
   try {
-    const json = (await client.queryHogql(hogql)) as { results?: [number][] }
+    const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
+      results?: [number][]
+    }
     return Number(json.results?.[0]?.[0]) || 0
   } catch (err) {
     logger.error(`PostHog visitors-total query failed: ${String(err)}`)
@@ -176,23 +178,25 @@ export async function fetchPosthogEventCountByBucket(
   logger: Logger,
   tz: string = 'UTC',
 ): Promise<{ bucketKey: string; value: number }[]> {
-  const tzDate = tzDateBucket(tz)
-  const timeExpr = granularity === 'hourly' ? hourBucketExpr(tz) : tzDate
+  const timeExpr = granularity === 'hourly' ? hourBucketExpr(tz) : tzDateBucket(tz)
 
-  const safeEvent = escapeStringLiteral(eventName)
-  const safeFrom = escapeDateLiteral(dateFrom)
-  const safeTo = escapeDateLiteral(dateTo)
-
-  // See note in fetchPosthogSourcesByBucket: parens around BETWEEN are
-  // load-bearing because HogQL's AND binds tighter than BETWEEN.
-  const hogql = `SELECT ${timeExpr} AS bucket, count() FROM events WHERE event = '${safeEvent}' AND (${tzDate} BETWEEN toDate('${safeFrom}') AND toDate('${safeTo}')) GROUP BY bucket ORDER BY bucket`
+  // One row per bucket — more than PostHog's default 100-row cap for any
+  // range over ~100 days, so LIMIT explicitly, newest first (truncation can
+  // only ever drop the oldest buckets), and re-sort chronologically below.
+  // `{eventName}` is a placeholder: the value travels in `values`.
+  const hogql = `SELECT ${timeExpr} AS bucket, count() FROM events WHERE event = {eventName} AND ${tzDateRangeCondition(tz)} GROUP BY bucket ORDER BY bucket DESC LIMIT ${HOGQL_MAX_GROUP_ROWS}`
 
   try {
-    const json = (await client.queryHogql(hogql)) as { results?: [unknown, number][] }
-    return (json.results ?? []).map(([bucket, count]) => ({
-      bucketKey: normalizeBucketKey(bucket),
-      value: Number(count) || 0,
-    }))
+    const json = (await client.queryHogql(hogql, {
+      eventName,
+      ...dateRangeValues(dateFrom, dateTo),
+    })) as { results?: [unknown, number][] }
+    return (json.results ?? [])
+      .map(([bucket, count]) => ({
+        bucketKey: normalizeBucketKey(bucket),
+        value: Number(count) || 0,
+      }))
+      .reverse()
   } catch (err) {
     logger.error(`PostHog event-count query failed: ${String(err)}`)
     return []
