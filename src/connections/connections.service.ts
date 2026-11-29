@@ -9,6 +9,7 @@ import { PosthogCredentialsService } from '../posthog/connection/credentials'
 import { StripeBackfillService } from '../stripe/sync/backfill.service'
 import { encryptForUser } from '../common/crypto/encryption'
 import { validateMcpConnection } from '../mcp/mcp-validate'
+import { OwnershipService } from '../common/ownership.service'
 import { ConnectionsRepository } from './connections.repository'
 
 export interface CreateConnectionDto {
@@ -43,6 +44,7 @@ export class ConnectionsService {
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly posthogCredentialsService: PosthogCredentialsService,
     private readonly stripeBackfillService: StripeBackfillService,
+    private readonly ownership: OwnershipService,
   ) {}
 
   async getConnections(userId: string) {
@@ -66,6 +68,10 @@ export class ConnectionsService {
   }
 
   async createConnection(dto: CreateConnectionDto, userId: string) {
+    // A project-scoped connection must target one of the user's own
+    // projects (service-role client: RLS won't stop a foreign id).
+    if (dto.projectId) await this.ownership.assertProject(dto.projectId, userId)
+
     // 1. Insert base connection record
     // project_id: null ⇒ "Common" (shared across all projects).
     const { data, error } = await this.connectionsRepository.insert({
@@ -108,6 +114,8 @@ export class ConnectionsService {
     userId: string,
   ) {
     // projectId === null ⇒ move to "Common" (shared across projects).
+    // A non-null target must be one of the user's own projects.
+    if (dto.projectId) await this.ownership.assertProject(dto.projectId, userId)
     const { data, error } = await this.connectionsRepository.updateProjectId(
       connectionId,
       userId,

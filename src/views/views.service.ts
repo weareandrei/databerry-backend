@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { PosthogLifecycleService } from '../posthog/lifecycle/hog-function'
+import { OwnershipService } from '../common/ownership.service'
 import { ViewsRepository } from './views.repository'
 
 /**
@@ -23,6 +24,15 @@ const COMPOSITE_VIEW_TYPES = new Set([
 ])
 const COMPOSITE_CONNECTION_TYPE = 'composite'
 
+/** Config keys only the server may set (see createView / updateView). */
+const SERVER_OWNED_CONFIG_KEYS = ['hogFunctionId']
+
+function stripServerOwnedConfig(config: Record<string, unknown> | undefined | null) {
+  const out: Record<string, unknown> = { ...(config ?? {}) }
+  for (const k of SERVER_OWNED_CONFIG_KEYS) delete out[k]
+  return out
+}
+
 export interface CreateViewDto {
   projectId: string
   folderId?: string
@@ -41,6 +51,7 @@ export class ViewsService {
     private readonly viewsRepository: ViewsRepository,
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly posthogLifecycleService: PosthogLifecycleService,
+    private readonly ownership: OwnershipService,
   ) {}
 
   async getViewsByFolder(folderId: string, userId: string, dateFrom?: string, dateTo?: string) {
@@ -195,6 +206,37 @@ export class ViewsService {
       `\n  ► createView\n  projectId      : ${dto.projectId}\n  folderId       : ${dto.folderId ?? 'none (project root)'}\n  connectionId   : ${dto.connectionId}\n  connectionType : ${dto.connectionType}\n  name           : ${dto.name}`,
     )
 
+    // Ownership first, BEFORE any insert. The Supabase client runs with
+    // the service-role key (RLS bypassed), so without these checks a
+    // caller could file a view under someone else's project / folder or
+    // — worse — attach it to someone else's connection, which for
+    // PostHog would register a hog function with THEIR credentials.
+    await this.ownership.assertProject(dto.projectId, userId)
+    if (dto.folderId) await this.ownership.assertFolder(dto.folderId, userId, dto.projectId)
+    if (dto.connectionId) {
+      const conn = await this.ownership.getOwnedConnection(dto.connectionId, userId)
+      // Same eligibility rules as `updateView`'s reassignment path.
+      if (conn.type !== dto.connectionType) {
+        throw new BadRequestException(
+          `Connection type "${conn.type}" does not match view connection_type "${dto.connectionType}"`,
+        )
+      }
+      if (conn.project_id != null && conn.project_id !== dto.projectId) {
+        throw new BadRequestException(
+          'Connection is scoped to a different project and is not eligible for this view',
+        )
+      }
+    }
+    // Validate before inserting so a bad request can't leave an orphan row.
+    if (dto.connectionType === 'posthog' && !dto.connectionId) {
+      throw new BadRequestException('PostHog views require a connectionId')
+    }
+
+    // `hogFunctionId` is server-owned: `deleteView` deletes whatever id is
+    // stored there using the view's connection credentials, so never take
+    // it from the client.
+    const clientConfig = stripServerOwnedConfig(dto.config)
+
     // New views append to the end of their container — the user's
     // expected mental model ("the thing I just made shows up at the
     // bottom"). Computed once up-front and threaded into both insert
@@ -213,7 +255,7 @@ export class ViewsService {
       connection_type: dto.connectionType,
       type: dto.type,
       name: dto.name,
-      config: dto.config ?? {},
+      config: clientConfig,
       is_pinned: false,
       user_id: userId,
       position,
@@ -222,6 +264,7 @@ export class ViewsService {
     // For PostHog views: create Hog Function first — if it fails, abort
     if (dto.connectionType === 'posthog') {
       const eventName = (dto.config?.eventName as string) ?? dto.name
+      const connectionId = dto.connectionId as string // validated above
 
       const { data: tempView, error: tempError } = await this.viewsRepository.insert(baseInsert)
 
@@ -230,9 +273,6 @@ export class ViewsService {
         throw new Error(tempError.message)
       }
 
-      if (!dto.connectionId) {
-        throw new Error('PostHog views require a connectionId')
-      }
       // Register the live auto-update destination (hog function). If this
       // fails — most often because the API key lacks the `hog_function:write`
       // scope — DON'T abort: keep the view and record that it has no hog
@@ -242,7 +282,7 @@ export class ViewsService {
       let hogFunctionId: string | null = null
       try {
         hogFunctionId = await this.posthogLifecycleService.createHogFunction(
-          dto.connectionId,
+          connectionId,
           tempView.id as string,
           eventName,
         )
@@ -251,7 +291,7 @@ export class ViewsService {
         this.logger.warn(`  ⚠ hog function failed (view kept, no live updates): ${detail}`)
       }
 
-      const finalConfig = { ...(dto.config ?? {}), hogFunctionId: hogFunctionId ?? null }
+      const finalConfig = { ...clientConfig, hogFunctionId: hogFunctionId ?? null }
       await this.viewsRepository.updateConfig(tempView.id as string, finalConfig)
 
       this.logger.log(
@@ -280,7 +320,18 @@ export class ViewsService {
     userId: string,
   ) {
     const patch: Record<string, unknown> = {}
-    if (dto.config !== undefined) patch.config = dto.config
+    if (dto.config !== undefined) {
+      // `config` is replaced wholesale, but `hogFunctionId` is server-owned
+      // (`deleteView` deletes whatever id is stored there with the view's
+      // PostHog credentials). Ignore the client's value and carry the
+      // stored one forward so a PATCH can neither forge nor drop it.
+      const { data: current } = await this.viewsRepository.findConnectionAndConfig(viewId, userId)
+      if (!current) throw new NotFoundException('View not found')
+      const config = stripServerOwnedConfig(dto.config)
+      const storedConfig = (current.config as Record<string, unknown> | null) ?? {}
+      if ('hogFunctionId' in storedConfig) config.hogFunctionId = storedConfig.hogFunctionId
+      patch.config = config
+    }
     if (dto.name !== undefined) patch.name = dto.name
 
     // Reassigning the connection: validate the chosen connection belongs to

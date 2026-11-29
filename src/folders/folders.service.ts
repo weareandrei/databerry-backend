@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common'
+import { OwnershipService } from '../common/ownership.service'
 import { FoldersRepository } from './folders.repository'
 
 export interface CreateFolderDto {
@@ -14,7 +15,10 @@ export interface UpdateFolderDto {
 
 @Injectable()
 export class FoldersService {
-  constructor(private readonly foldersRepository: FoldersRepository) {}
+  constructor(
+    private readonly foldersRepository: FoldersRepository,
+    private readonly ownership: OwnershipService,
+  ) {}
 
   async getFolders(userId: string) {
     const { data, error } = await this.foldersRepository.findByUserId(userId)
@@ -29,6 +33,11 @@ export class FoldersService {
   }
 
   async createFolder(dto: CreateFolderDto, userId: string) {
+    // Service-role client (RLS bypassed): check the target project — and
+    // the parent folder, which must sit in that same project — belong to
+    // this user before inserting.
+    await this.ownership.assertProject(dto.projectId, userId)
+    if (dto.parentId) await this.ownership.assertFolder(dto.parentId, userId, dto.projectId)
     const { data, error } = await this.foldersRepository.insert({
       name: dto.name,
       parent_id: dto.parentId ?? null,

@@ -1,4 +1,5 @@
-import { ForbiddenException, Injectable, Logger } from '@nestjs/common'
+import { BadRequestException, ForbiddenException, Injectable, Logger } from '@nestjs/common'
+import { OwnershipService } from '../common/ownership.service'
 import { ProjectsRepository } from '../projects/projects.repository'
 import { ProjectSettingsRepository } from './project-settings.repository'
 
@@ -20,6 +21,7 @@ export class ProjectSettingsService {
   constructor(
     private readonly projectSettingsRepository: ProjectSettingsRepository,
     private readonly projectsRepository: ProjectsRepository,
+    private readonly ownership: OwnershipService,
   ) {}
 
   async get(projectId: string, userId: string): Promise<ProjectSettings> {
@@ -50,8 +52,20 @@ export class ProjectSettingsService {
       project_id: projectId,
       updated_at: new Date().toISOString(),
     }
-    if (dto.conversionConnectionId !== undefined)
+    if (dto.conversionConnectionId !== undefined) {
+      // The conversion connection is later used to query the provider with
+      // its stored credentials, so it must be one of the user's own
+      // connections and eligible for this project (scoped to it, or Common).
+      if (dto.conversionConnectionId) {
+        const conn = await this.ownership.getOwnedConnection(dto.conversionConnectionId, userId)
+        if (conn.project_id != null && conn.project_id !== projectId) {
+          throw new BadRequestException(
+            'Connection is scoped to a different project and is not eligible for this project',
+          )
+        }
+      }
       patch.conversion_connection_id = dto.conversionConnectionId
+    }
     if (dto.conversionEvent !== undefined) patch.conversion_event = dto.conversionEvent
 
     const { data, error } = await this.projectSettingsRepository.upsert(patch)
