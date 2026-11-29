@@ -50,6 +50,17 @@ export class PosthogConnectionController {
     if (!apiKey) throw new UnauthorizedException('Missing PostHog API key')
     if (!host) throw new BadGatewayException('Missing PostHog host')
 
+    // The most common mix-up: PostHog shows the *project* API key
+    // (`phc_…`, used by the tracking snippet) right on the project page,
+    // but reading data needs a *personal* API key (`phx_…`).
+    if (apiKey.startsWith('phc_')) {
+      throw new UnauthorizedException(
+        "That's a PostHog project API key (it starts with phc_). Databerry needs a " +
+          'personal API key instead — it starts with phx_. Create one in PostHog under ' +
+          'your avatar → Settings → Personal API keys.',
+      )
+    }
+
     const res = await fetch(`${host}/api/projects/`, {
       headers: { Authorization: `Bearer ${apiKey}` },
     })
@@ -66,10 +77,18 @@ export class PosthogConnectionController {
       // the key, and region mismatch — in plain language so the
       // frontend can show this verbatim without a translation layer.
       if (res.status === 401 || res.status === 403) {
+        // PostHog's own reason (wrong key, missing scope, key limited to
+        // other projects…) is the most useful thing we can show, so pass
+        // it through after our checklist.
+        const detail =
+          typeof (responseBody as { detail?: unknown }).detail === 'string'
+            ? ` PostHog says: "${(responseBody as { detail: string }).detail}"`
+            : ''
         throw new UnauthorizedException(
           "PostHog didn't accept this API key. Two things to check: " +
             '(1) the key was copied correctly (no extra spaces), and ' +
-            "(2) you picked the right region — if your PostHog account is on EU Cloud, switch the region toggle to EU.",
+            "(2) you picked the right region — if your PostHog account is on EU Cloud, switch the region toggle to EU." +
+            detail,
         )
       }
       throw new BadGatewayException(
