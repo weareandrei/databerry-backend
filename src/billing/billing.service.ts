@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  InternalServerErrorException,
   Logger,
   NotFoundException,
 } from '@nestjs/common'
@@ -193,40 +194,33 @@ export class BillingService {
     return customer.id
   }
 
-  async handleWebhook(rawBody: Buffer, signature: string): Promise<void> {
+  /**
+   * Verify the billing webhook signature and parse the event. 400 on a bad
+   * signature; 500 when the secret isn't configured, so Stripe retries
+   * once it is instead of the event being dropped.
+   */
+  verifyWebhook(rawBody: Buffer, signature: string): Stripe.Event {
     const webhookSecret = process.env.STRIPE_BILLING_WEBHOOK_SECRET
     if (!webhookSecret) {
-      this.logger.error(
-        'STRIPE_BILLING_WEBHOOK_SECRET not set — skipping billing webhook',
-      )
-      return
+      this.logger.error('STRIPE_BILLING_WEBHOOK_SECRET not set — cannot verify billing webhook')
+      throw new InternalServerErrorException('Billing webhook is not configured')
     }
 
-    this.logger.debug(
-      `Billing webhook signature check  ` +
-        `bodyIsBuffer=${Buffer.isBuffer(rawBody)}  ` +
-        `bodySize=${rawBody?.length ?? 'undefined'}  ` +
-        `signaturePresent=${!!signature}  ` +
-        `signaturePrefix=${signature?.slice(0, 16) ?? 'n/a'}  ` +
-        `secretPrefix=${webhookSecret.slice(0, 12)}…`,
-    )
-
-    let event: Stripe.Event
     try {
-      event = this.getStripe().webhooks.constructEvent(
-        rawBody,
-        signature,
-        webhookSecret,
-      )
+      return this.getStripe().webhooks.constructEvent(rawBody, signature, webhookSecret)
     } catch (err) {
+      // Body / signature state only — never log any part of the secret.
       this.logger.error(
         `Billing webhook signature verification failed: ${String(err)}  ` +
-          `(see DEBUG diagnostic line above for body/secret state)`,
+          `(bodyIsBuffer=${Buffer.isBuffer(rawBody)}  bodySize=${rawBody?.length ?? 'undefined'})`,
       )
       throw new BadRequestException('Invalid Stripe signature')
     }
+  }
 
-    this.logger.log(`Billing webhook  type=${event.type}`)
+  /** Apply a verified billing event. Throws on failure (→ 5xx → Stripe retries). */
+  async processEvent(event: Stripe.Event): Promise<void> {
+    this.logger.log(`Billing webhook  id=${event.id}  type=${event.type}`)
 
     switch (event.type) {
       case 'customer.subscription.created':

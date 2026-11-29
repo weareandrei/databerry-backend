@@ -33,7 +33,7 @@ stripe/
     oauth.ts                   ← StripeOAuthService
   webhook/
     webhook.module.ts
-    handler.ts                 ← StripeWebhookService.handleStripeEvent()
+    handler.ts                 ← StripeWebhookService.verifyEvent() + processEvent()
     events/
       payment-succeeded.ts     ← handlePaymentSucceeded() + addToDailyRevenue()
   views/

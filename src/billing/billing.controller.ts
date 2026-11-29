@@ -5,6 +5,7 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  InternalServerErrorException,
   Logger,
   Post,
   RawBody,
@@ -13,6 +14,7 @@ import {
 } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { BillingService } from './billing.service'
+import { StripeEventLedger } from '../common/stripe-event-ledger.service'
 
 /**
  * Billing HTTP surface — two endpoints:
@@ -26,7 +28,7 @@ import { BillingService } from './billing.service'
  *   POST /billing/webhook
  *     NO auth — Stripe calls this directly. Verified by the
  *     `STRIPE_BILLING_WEBHOOK_SECRET` signature inside the
- *     service. Handles subscription lifecycle events (created /
+ *     service, deduped by event id (`StripeEventLedger`). Handles subscription lifecycle events (created /
  *     updated / deleted) and updates `accounts.plan_id` accordingly.
  *
  * The webhook endpoint is under `/billing/` (not `/webhooks/`)
@@ -39,7 +41,10 @@ import { BillingService } from './billing.service'
 export class BillingController {
   private readonly logger = new Logger(BillingController.name)
 
-  constructor(private readonly billingService: BillingService) {}
+  constructor(
+    private readonly billingService: BillingService,
+    private readonly stripeEventLedger: StripeEventLedger,
+  ) {}
 
   @Post('checkout-session')
   @UseGuards(SupabaseAuthGuard)
@@ -57,26 +62,37 @@ export class BillingController {
     )
   }
 
+  /**
+   * Synchronous: verify the signature (400 if bad), skip already-processed
+   * event ids, apply the event, then answer 200. A processing failure
+   * answers 500 so Stripe retries — previously this returned 200 before
+   * processing, so a transient DB error silently lost a plan change.
+   */
   @Post('webhook')
   @HttpCode(HttpStatus.OK)
   async handleWebhook(
     @RawBody() rawBody: Buffer,
     @Headers('stripe-signature') sig: string,
-  ): Promise<{ ok: true }> {
+  ): Promise<{ ok: true; duplicate?: true }> {
     if (!sig) throw new BadRequestException('Missing stripe-signature header')
 
-    // Fire-and-forget — Stripe expects a fast 200 back. Errors are
-    // logged inside the service; we don't want a transient DB
-    // hiccup to make the webhook endpoint look broken from
-    // Stripe's perspective. For permanent failures (bad signature),
-    // the service throws and the BadRequestException reaches the
-    // caller — that we DO want Stripe to see.
-    this.billingService
-      .handleWebhook(rawBody, sig)
-      .catch(err =>
-        this.logger.error('handleBillingWebhook failed', err?.message),
-      )
+    const event = this.billingService.verifyWebhook(rawBody, sig)
 
+    if (await this.stripeEventLedger.isProcessed(event.id)) {
+      this.logger.log(`Billing webhook  id=${event.id}  already processed — skipping`)
+      return { ok: true, duplicate: true }
+    }
+
+    try {
+      await this.billingService.processEvent(event)
+    } catch (err) {
+      this.logger.error(
+        `handleBillingWebhook failed  id=${event.id}  type=${event.type}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      throw new InternalServerErrorException('Webhook processing failed')
+    }
+
+    await this.stripeEventLedger.markProcessed(event.id, 'billing')
     return { ok: true }
   }
 }

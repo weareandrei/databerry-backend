@@ -5,6 +5,7 @@ import { WebhooksRepository } from './webhooks.repository'
 import { ViewsRepository } from '../views/views.repository'
 import { StripeWebhookModule } from '../stripe/webhook/webhook.module'
 import { PosthogWebhookModule } from '../posthog/webhook/webhook.module'
+import { StripeEventLedger } from '../common/stripe-event-ledger.service'
 
 @Module({
   imports: [StripeWebhookModule, PosthogWebhookModule],
@@ -13,6 +14,7 @@ import { PosthogWebhookModule } from '../posthog/webhook/webhook.module'
     WebhooksRepository,
     ViewsRepository,
     CustomWebhookService,
+    StripeEventLedger,
   ],
 })
 export class WebhooksModule {}

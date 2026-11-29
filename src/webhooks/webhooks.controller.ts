@@ -9,10 +9,12 @@ import {
   HttpCode,
   HttpStatus,
   BadRequestException,
+  InternalServerErrorException,
 } from '@nestjs/common'
 import { CustomWebhookService } from './custom-webhook.service'
 import { StripeWebhookService } from '../stripe/webhook/handler'
 import { PosthogWebhookService } from '../posthog/webhook/handler'
+import { StripeEventLedger } from '../common/stripe-event-ledger.service'
 
 // This controller has NO auth guard — PostHog and Stripe call it directly
 @Controller('webhooks')
@@ -23,6 +25,7 @@ export class WebhooksController {
     private readonly customWebhookService: CustomWebhookService,
     private readonly stripeWebhookService: StripeWebhookService,
     private readonly posthogWebhookService: PosthogWebhookService,
+    private readonly stripeEventLedger: StripeEventLedger,
   ) {}
 
   @Post('posthog/:connectionId/:viewId')
@@ -47,15 +50,38 @@ export class WebhooksController {
     return { ok: true }
   }
 
+  /**
+   * Stripe Connect events (charges on users' own Stripe accounts).
+   *
+   * Synchronous on purpose: verify the signature (400 if bad), skip
+   * already-processed event ids, process, and only then answer 200. A
+   * processing failure answers 500 so Stripe retries the delivery
+   * (it retries with backoff for up to 3 days); the old fire-and-forget
+   * version returned 200 first and silently lost any event whose
+   * processing failed.
+   */
   @Post('stripe')
   @HttpCode(HttpStatus.OK)
   async handleStripeWebhook(@RawBody() rawBody: Buffer, @Headers('stripe-signature') sig: string) {
     if (!sig) throw new BadRequestException('Missing stripe-signature header')
 
-    // Fire-and-forget — Stripe expects a fast 200 back
-    this.stripeWebhookService
-      .handleStripeEvent(rawBody, sig)
-      .catch(err => this.logger.error('handleStripeEvent failed', err?.message))
+    const event = this.stripeWebhookService.verifyEvent(rawBody, sig)
+
+    if (await this.stripeEventLedger.isProcessed(event.id)) {
+      this.logger.log(`Stripe webhook  id=${event.id}  already processed — skipping`)
+      return { ok: true, duplicate: true }
+    }
+
+    try {
+      await this.stripeWebhookService.processEvent(event)
+    } catch (err) {
+      this.logger.error(
+        `handleStripeEvent failed  id=${event.id}  type=${event.type}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      throw new InternalServerErrorException('Webhook processing failed')
+    }
+
+    await this.stripeEventLedger.markProcessed(event.id, 'connect')
     return { ok: true }
   }
 
