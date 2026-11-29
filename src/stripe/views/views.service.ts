@@ -76,7 +76,7 @@ export class StripeViewsService {
     dateFrom?: string,
     dateTo?: string,
     tz: string = 'UTC',
-  ): Promise<{ value: string | null; unavailable?: boolean }> {
+  ): Promise<{ value: string | null; unavailable?: boolean; currency?: string | null }> {
     const ctx = buildViewFetchContext(dateFrom, dateTo, tz)
     const { from, to, isSingleDay } = ctx
 
@@ -98,7 +98,7 @@ export class StripeViewsService {
       return this.fetchSubscriptionMetric(connectionId, viewType, userId, from)
     }
 
-    const { rows, accountId } = await this.fetchChargesForConnection(
+    const { rows, accountId, currency } = await this.fetchChargesForConnection(
       connectionId,
       userId,
       from,
@@ -123,8 +123,10 @@ export class StripeViewsService {
       await this.viewsService.upsertValue(connectionId, viewType, value, from)
     }
 
-    this.logger.log(`fetchLiveValue → ${value}`)
-    return { value }
+    this.logger.log(`fetchLiveValue → ${value} ${currency ?? ''}`)
+    // `currency` is additive on the wire: the value is minor units of THIS
+    // currency (charges in other currencies are left out — see currency.ts).
+    return { value, currency }
   }
 
   /**
@@ -138,13 +140,14 @@ export class StripeViewsService {
    *   - mrr:         cents-string ("12345" = $123.45)
    *   - active_subs: integer-string ("17")
    *   - churn_rate:  one-decimal percent string ("4.2")  — frontend appends '%'
+   * `currency` is set for MRR (minor units of the account's primary currency).
    */
   private async fetchSubscriptionMetric(
     connectionId: string,
     viewType: 'stripe_mrr' | 'stripe_active_subs' | 'stripe_churn_rate',
     userId: string,
     cacheDate: string,
-  ): Promise<{ value: string | null; unavailable?: boolean }> {
+  ): Promise<{ value: string | null; unavailable?: boolean; currency?: string | null }> {
     const { data: conn } = await this.connectionsRepository.findIdByConnectionAndUser(
       connectionId,
       userId,
@@ -158,6 +161,7 @@ export class StripeViewsService {
     if (!accountId) return { value: null, unavailable: true }
 
     let value: string
+    let currency: string | null | undefined
 
     if (viewType === 'stripe_churn_rate') {
       const { churnRate } = await fetchChurnRate30d(this.stripeRepository, accountId)
@@ -167,12 +171,13 @@ export class StripeViewsService {
         this.connectionsRepository,
         connectionId,
       )
-      const { activeSubs, mrrCents } = await fetchActiveSubsAndMrr(
+      const mrr = await fetchActiveSubsAndMrr(
         this.stripeRepository,
         accountId,
         productFilter,
       )
-      value = viewType === 'stripe_mrr' ? String(mrrCents) : String(activeSubs)
+      value = viewType === 'stripe_mrr' ? String(mrr.mrrCents) : String(mrr.activeSubs)
+      if (viewType === 'stripe_mrr') currency = mrr.currency
     }
 
     // Cache for cross-provider single-value tiles. The metric is
@@ -181,7 +186,7 @@ export class StripeViewsService {
     await this.viewsService.upsertValue(connectionId, viewType, value, cacheDate)
 
     this.logger.log(`  ✓ fetchSubscriptionMetric → ${value}`)
-    return { value }
+    return currency === undefined ? { value } : { value, currency }
   }
 
   /**
@@ -287,7 +292,8 @@ export class StripeViewsService {
   /**
    * Verify the connection belongs to the user, resolve its stripe_account_id,
    * apply the per-connection product filter, and pull charges. Returns rows
-   * shaped for downstream bucketing.
+   * shaped for downstream bucketing, all in `currency` (the account's
+   * primary currency — see `currency.ts`).
    *
    * Returns `{ rows: [], accountId: null }` for a non-Stripe / unlinked
    * connection so callers can render an "unavailable" empty state.
@@ -298,7 +304,7 @@ export class StripeViewsService {
     dateFrom: string,
     dateTo: string,
     tz: string = 'UTC',
-  ): Promise<{ rows: ChargeRow[]; accountId: string | null }> {
+  ): Promise<{ rows: ChargeRow[]; accountId: string | null; currency: string | null }> {
     const { data: conn } = await this.connectionsRepository.findIdByConnectionAndUser(
       connectionId,
       userId,
@@ -309,13 +315,13 @@ export class StripeViewsService {
       this.connectionsRepository,
       connectionId,
     )
-    if (!accountId) return { rows: [], accountId: null }
+    if (!accountId) return { rows: [], accountId: null, currency: null }
 
     const productFilter = await getConnectionProductFilter(
       this.connectionsRepository,
       connectionId,
     )
-    const rows = await fetchAccountCharges(
+    const { rows, currency } = await fetchAccountCharges(
       this.stripeRepository,
       accountId,
       dateFrom,
@@ -324,7 +330,7 @@ export class StripeViewsService {
       tz,
     )
 
-    return { rows, accountId }
+    return { rows, accountId, currency }
   }
 }
 

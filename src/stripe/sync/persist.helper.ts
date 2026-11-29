@@ -1,3 +1,4 @@
+import { isMissingColumnError } from '../../common/schema-compat'
 import type { StripeRepository } from '../stripe.repository'
 import type { ResolvedLineItem } from './line-items.helper'
 import {
@@ -22,12 +23,19 @@ export async function upsertAccount(
   account: StripeAccountRow,
 ): Promise<void> {
   const displayName = account.business_profile?.name ?? null
+  const base = { id: account.id, display_name: displayName, livemode: account.livemode }
 
-  const { error } = await stripeRepo.upsertAccount({
-    id: account.id,
-    display_name: displayName,
-    livemode: account.livemode,
-  })
+  // `default_currency` is the revenue tiles' reporting currency (see
+  // stripe/views/currency.ts). Only written when Stripe gave us one, so a
+  // partial account object never blanks it.
+  const defaultCurrency = account.default_currency?.toLowerCase() ?? null
+  let { error } = await stripeRepo.upsertAccount(
+    defaultCurrency ? { ...base, default_currency: defaultCurrency } : base,
+  )
+  if (error && defaultCurrency && isMissingColumnError(error)) {
+    // scripts/2026-12-stripe-default-currency.sql not applied yet.
+    ;({ error } = await stripeRepo.upsertAccount(base))
+  }
 
   if (error) throw new Error(`stripe_accounts upsert: ${error.message}`)
 }

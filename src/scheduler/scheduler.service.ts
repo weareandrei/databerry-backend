@@ -128,7 +128,7 @@ export class SchedulerService {
       connectionId,
     )
     const date = row.created_at
-    const charges = await fetchAccountCharges(
+    const { rows: charges } = await fetchAccountCharges(
       this.stripeRepository,
       accountId,
       date,

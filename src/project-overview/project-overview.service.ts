@@ -25,7 +25,10 @@ import {
 import { fetchPosthogUsersList } from '../posthog/views/live/users'
 import { fetchPosthogCountriesList } from '../posthog/views/live/countries'
 import { fetchPosthogPagesList } from '../posthog/views/live/pages'
-import { fetchStripeRevenueByBucketFromStorage } from '../stripe/views/live/revenue-by-bucket'
+import {
+  fetchStripeRevenueByBucketFromStorage,
+  type RevenueBuckets,
+} from '../stripe/views/live/revenue-by-bucket'
 import {
   getConnectionProductFilter,
   getStripeAccountIdForConnection,
@@ -275,6 +278,17 @@ function buildBuckets(
   return buckets
 }
 
+/**
+ * Timezone to bucket Stripe revenue in so it lands on `buildBuckets`' grid:
+ * the hourly (daily-mode) grid is anchored at the user's local midnight,
+ * but the daily (weekly/monthly) grid still iterates UTC days — using the
+ * user's tz there would key revenue to local midnights that match no
+ * bucket. Switch daily to `tz` together with that grid.
+ */
+function revenueTzForGrid(gran: BucketGranularity, tz: string): string {
+  return gran === 'hourly' ? tz : 'UTC'
+}
+
 @Injectable()
 export class ProjectOverviewService {
   private readonly logger = new Logger(ProjectOverviewService.name)
@@ -467,7 +481,7 @@ export class ProjectOverviewService {
     dateFrom: string,
     dateTo: string,
     tz: string = 'UTC',
-  ): Promise<{ totalVisitors: number; totalRevenue: number }> {
+  ): Promise<{ totalVisitors: number; totalRevenue: number; revenueCurrency: string | null }> {
     this.logger.log(
       `fetchWorkspaceTotals  ${dateFrom}→${dateTo} tz=${tz}`,
     )
@@ -475,7 +489,7 @@ export class ProjectOverviewService {
     const { data: projects, error } = await this.projectsRepository.findByUserId(userId)
     if (error) {
       this.logger.warn(`workspace totals projects list failed: ${error.message}`)
-      return { totalVisitors: 0, totalRevenue: 0 }
+      return { totalVisitors: 0, totalRevenue: 0, revenueCurrency: null }
     }
 
     const seenTrafficConnections = new Set<string>()
@@ -491,13 +505,10 @@ export class ProjectOverviewService {
       if (n != null) totalVisitors += n
     }
 
-    const totalRevenue = await this.fetchStripeRevenueForWorkspace(
-      userId,
-      dateFrom,
-      dateTo,
-    )
+    const revenue = await this.fetchStripeRevenueForWorkspace(userId, dateFrom, dateTo, tz)
 
-    return { totalVisitors, totalRevenue }
+    // `revenueCurrency` is additive on the wire (lower-case ISO code).
+    return { totalVisitors, totalRevenue: revenue.total, revenueCurrency: revenue.currency }
   }
 
   /**
@@ -594,7 +605,14 @@ export class ProjectOverviewService {
     // wrinkle vs. visitors/conversions is the cents-to-dollars
     // conversion and the synthetic "Revenue" source row.
     try {
-      const amounts = await this.fetchStripeRevenueForProject(ctx.userId, ctx.projectId, dateFrom, dateTo, gran)
+      const { buckets: amounts } = await this.fetchStripeRevenueForProject(
+        ctx.userId,
+        ctx.projectId,
+        dateFrom,
+        dateTo,
+        gran,
+        revenueTzForGrid(gran, tz),
+      )
       const byUnix = new Map(amounts.map(a => [a.bucketUnix, a.value]))
       for (let i = 0; i < buckets.length; i++) {
         const cents = byUnix.get(buckets[i].unix) ?? 0
@@ -626,7 +644,14 @@ export class ProjectOverviewService {
 
     if (secondaryMetric === 'revenue') {
       try {
-        const amounts = await this.fetchStripeRevenueForProject(ctx.userId, ctx.projectId, dateFrom, dateTo, gran)
+        const { buckets: amounts } = await this.fetchStripeRevenueForProject(
+          ctx.userId,
+          ctx.projectId,
+          dateFrom,
+          dateTo,
+          gran,
+          revenueTzForGrid(gran, tz),
+        )
         const byUnix = new Map(amounts.map(a => [a.bucketUnix, a.value]))
         let sum = 0
         for (let i = 0; i < buckets.length; i++) {
@@ -1141,16 +1166,20 @@ export class ProjectOverviewService {
     dateFrom: string,
     dateTo: string,
     gran: BucketGranularity,
-  ): Promise<{ bucketUnix: number; value: number }[]> {
+    tz: string,
+  ): Promise<RevenueBuckets> {
     const { data: conns } = await this.connectionsRepository.findStripeConnectionsForProject(
       userId,
       projectId,
     )
 
-    if (!conns || conns.length === 0) return []
+    if (!conns || conns.length === 0) return { currency: null, buckets: [] }
 
     const merged = new Map<number, number>()
     const accountsCoveredUnfiltered = new Set<string>()
+    // Accounts in a different primary currency than the first one are
+    // left out rather than added (no FX — see stripe/views/currency.ts).
+    let currency: string | null = null
 
     for (const c of conns) {
       try {
@@ -1172,45 +1201,72 @@ export class ProjectOverviewService {
           accountsCoveredUnfiltered.add(accountId)
         }
 
-        const rows = await fetchStripeRevenueByBucketFromStorage(
+        const res = await fetchStripeRevenueByBucketFromStorage(
           this.stripeRepository,
           accountId,
           dateFrom,
           dateTo,
           gran,
           productFilter,
+          tz,
         )
+        if (!this.acceptRevenueCurrency(currency, res.currency, c.id as string)) continue
+        currency = currency ?? res.currency
 
-        for (const r of rows) {
+        for (const r of res.buckets) {
           merged.set(r.bucketUnix, (merged.get(r.bucketUnix) ?? 0) + r.value)
         }
       } catch (err) {
         this.logger.warn(`Stripe connection ${c.id} failed: ${String(err)}`)
       }
     }
-    return Array.from(merged.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([bucketUnix, value]) => ({ bucketUnix, value }))
+    return {
+      currency,
+      buckets: Array.from(merged.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([bucketUnix, value]) => ({ bucketUnix, value })),
+    }
   }
 
   /**
-   * Workspace-wide Stripe revenue in dollars for the date range.
-   * Same account / product-filter dedup as `fetchStripeRevenueForProject`,
-   * but across every Stripe connection the user owns (so Common accounts
-   * aren't counted once per project).
+   * True when an account's revenue may be added to a running total in
+   * `current` (null = nothing added yet). Mismatched currencies are logged
+   * and skipped instead of being summed.
+   */
+  private acceptRevenueCurrency(
+    current: string | null,
+    incoming: string | null,
+    connectionId: string,
+  ): boolean {
+    if (!current || !incoming || current === incoming) return true
+    this.logger.warn(
+      `Stripe connection ${connectionId} reports ${incoming}, total is in ${current} — left out (no FX conversion)`,
+    )
+    return false
+  }
+
+  /**
+   * Workspace-wide Stripe revenue in major units (e.g. dollars) for the
+   * date range, in the user's `tz` (same day boundaries as the visitors
+   * total next to it). Same account / product-filter dedup as
+   * `fetchStripeRevenueForProject`, but across every Stripe connection the
+   * user owns (so Common accounts aren't counted once per project). Only
+   * accounts in the first account's primary currency are added.
    */
   private async fetchStripeRevenueForWorkspace(
     userId: string,
     dateFrom: string,
     dateTo: string,
-  ): Promise<number> {
+    tz: string,
+  ): Promise<{ total: number; currency: string | null }> {
     const { data: conns } = await this.connectionsRepository.findStripeConnectionsForUser(userId)
-    if (!conns || conns.length === 0) return 0
+    if (!conns || conns.length === 0) return { total: 0, currency: null }
 
     // Daily buckets are enough — we only need the period sum, not the
     // chart series. Using 'daily' keeps the storage query cheap.
     const gran: BucketGranularity = 'daily'
     let sumCents = 0
+    let currency: string | null = null
     const accountsCoveredUnfiltered = new Set<string>()
 
     for (const c of conns) {
@@ -1231,21 +1287,26 @@ export class ProjectOverviewService {
           accountsCoveredUnfiltered.add(accountId)
         }
 
-        const rows = await fetchStripeRevenueByBucketFromStorage(
+        const res = await fetchStripeRevenueByBucketFromStorage(
           this.stripeRepository,
           accountId,
           dateFrom,
           dateTo,
           gran,
           productFilter,
+          tz,
         )
-        for (const r of rows) sumCents += r.value
+        if (!this.acceptRevenueCurrency(currency, res.currency, c.id as string)) continue
+        currency = currency ?? res.currency
+        for (const r of res.buckets) sumCents += r.value
       } catch (err) {
         this.logger.warn(`Stripe connection ${c.id} failed (workspace): ${String(err)}`)
       }
     }
 
-    return sumCents / 100
+    // Minor → major units. /100 is right for two-decimal currencies; zero-
+    // decimal ones (JPY, KRW…) would need /1 — not handled yet.
+    return { total: sumCents / 100, currency }
   }
 
   /**

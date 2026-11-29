@@ -9,6 +9,8 @@ export interface StripeAccountRow {
   id: string
   business_profile?: { name?: string | null } | null
   livemode: boolean
+  /** Stripe's `account.default_currency` (lower-case ISO code). */
+  default_currency?: string | null
 }
 
 export interface StripeProductRow {

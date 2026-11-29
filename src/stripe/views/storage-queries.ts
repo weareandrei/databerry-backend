@@ -2,8 +2,12 @@ import type {
   ConnectionsRepository,
   StripeCredentialTable,
 } from '../../connections/connections.repository'
+import { Logger } from '@nestjs/common'
+import { fetchAllPages } from '../../common/paginate'
+import { isMissingColumnError } from '../../common/schema-compat'
 import { localMidnightUtc } from '../../common/tz'
 import type { StripeRepository } from '../stripe.repository'
+import { pickPrimaryCurrency, splitByCurrency } from './currency'
 import {
   subItemsTouchProducts,
   type PersistedSubItem,
@@ -25,9 +29,23 @@ function addOneDay(yyyymmdd: string): string {
   return `${yy}-${mm}-${dd}`
 }
 
+const logger = new Logger('StripeStorageQueries')
+
 export interface ChargeRow {
   amount: number
   created: string // ISO timestamp
+  currency: string // lower-case ISO code, e.g. 'usd'
+  customerId: string | null
+}
+
+/**
+ * Charges for one account, already reduced to the account's primary
+ * currency (see `currency.ts`). `currency` is null only when there are no
+ * charges and the account's default currency isn't known.
+ */
+export interface ChargeSet {
+  rows: ChargeRow[]
+  currency: string | null
 }
 
 function credentialTableForType(type: string): StripeCredentialTable | null {
@@ -86,14 +104,35 @@ export async function getConnectionProductFilter(
 }
 
 /**
- * Pull every succeeded charge for an account over [from, to] (inclusive both
- * ends, UTC date strings). When `productIds` is non-empty, joins line_items
- * and only counts the portion of each charge attributed to those products
- * (so a $30 charge with one $20 line item for product A and one $10 line
- * item for product B sums as $20 when filtered to A).
+ * `stripe_accounts.default_currency`, or null when unknown / the column
+ * isn't there yet (scripts/2026-12-stripe-default-currency.sql).
+ */
+export async function getAccountDefaultCurrency(
+  stripeRepo: StripeRepository,
+  stripeAccountId: string,
+): Promise<string | null> {
+  const { data, error } = await stripeRepo.findAccountDefaultCurrency(stripeAccountId)
+  if (error) {
+    if (!isMissingColumnError(error)) {
+      logger.warn(`stripe_accounts default_currency read failed: ${error.message}`)
+    }
+    return null
+  }
+  return ((data?.default_currency as string | null) ?? null)?.toLowerCase() ?? null
+}
+
+/**
+ * Every succeeded charge for an account over [dateFrom, dateTo] (inclusive
+ * both ends, local dates in `tz`), paged through in full. When
+ * `productIds` is non-empty, reads line items for those products instead
+ * and only counts the portion of each charge attributed to them (so a $30
+ * charge with one $20 line item for product A and one $10 line item for
+ * product B sums as $20 when filtered to A).
  *
  * Returns charge-level rows (not line-item rows), with `amount` already
- * adjusted for the product filter when applicable. This shape lets
+ * adjusted for the product filter when applicable, and ONLY in the
+ * account's primary currency — other currencies are dropped and logged
+ * (see `currency.ts` for why we don't add them). This shape lets
  * downstream bucket-stitching code stay agnostic to whether a filter is
  * active.
  *
@@ -108,53 +147,77 @@ export async function fetchAccountCharges(
   dateTo: string,
   productIds: string[] = [],
   tz: string = 'UTC',
-): Promise<ChargeRow[]> {
+): Promise<ChargeSet> {
   const fromISO = localMidnightUtc(dateFrom, tz).toISOString()
   const toExclusiveISO = localMidnightUtc(addOneDay(dateTo), tz).toISOString()
 
+  let all: ChargeRow[]
   if (productIds.length === 0) {
-    const { data, error } = await stripeRepo.findSucceededChargesInRange(
-      stripeAccountId,
-      fromISO,
-      toExclusiveISO,
-    )
-
-    if (error) throw new Error(`stripe_charges read: ${error.message}`)
-    return (data ?? []).map(r => ({
+    const data = await fetchAllPages((from, to) =>
+      stripeRepo.findSucceededChargesInRange(stripeAccountId, fromISO, toExclusiveISO, { from, to }),
+    ).catch(err => {
+      throw new Error(`stripe_charges read: ${String(err instanceof Error ? err.message : err)}`)
+    })
+    all = data.map(r => ({
       amount: Number(r.amount),
       created: r.created as string,
+      currency: String(r.currency ?? '').toLowerCase(),
+      customerId: (r.customer_id as string | null) ?? null,
     }))
+  } else {
+    const liRows = await fetchAllPages((from, to) =>
+      stripeRepo.findSucceededLineItemsInRange(
+        stripeAccountId,
+        productIds,
+        fromISO,
+        toExclusiveISO,
+        { from, to },
+      ),
+    ).catch(err => {
+      throw new Error(`stripe_line_items read: ${String(err instanceof Error ? err.message : err)}`)
+    })
+
+    // Collapse line items back to one row per charge.
+    const byCharge = new Map<string, ChargeRow>()
+    for (const li of liRows) {
+      const embedded = li.stripe_charges as unknown
+      const charge = (Array.isArray(embedded) ? embedded[0] : embedded) as
+        | { created: string; currency: string; customer_id: string | null }
+        | undefined
+      if (!charge) continue
+      const id = li.charge_id as string
+      const existing = byCharge.get(id)
+      if (existing) {
+        existing.amount += Number(li.amount)
+      } else {
+        byCharge.set(id, {
+          amount: Number(li.amount),
+          created: charge.created,
+          currency: String(charge.currency ?? '').toLowerCase(),
+          customerId: charge.customer_id ?? null,
+        })
+      }
+    }
+    all = Array.from(byCharge.values())
   }
 
-  const { data: liRows, error: liErr } = await stripeRepo.findLineItemsByAccountAndProducts(
-    stripeAccountId,
-    productIds,
-  )
-
-  if (liErr) throw new Error(`stripe_line_items read: ${liErr.message}`)
-  if (!liRows || liRows.length === 0) return []
-
-  const sumByCharge = new Map<string, number>()
-  for (const li of liRows) {
-    const id = li.charge_id as string
-    sumByCharge.set(id, (sumByCharge.get(id) ?? 0) + Number(li.amount))
+  const accountDefault = await getAccountDefaultCurrency(stripeRepo, stripeAccountId)
+  const currency = pickPrimaryCurrency(all, accountDefault)
+  const { kept, excluded } = splitByCurrency(all, currency)
+  if (excluded.length > 0) {
+    logger.warn(
+      `account ${stripeAccountId}: left ${excluded
+        .map(e => `${e.count} ${e.currency} charge(s)`)
+        .join(', ')} out of the ${currency} total (no FX conversion)`,
+    )
   }
-
-  const chargeIds = Array.from(sumByCharge.keys())
-  const { data: chargeRows, error: chargeErr } =
-    await stripeRepo.findSucceededChargesByIdsInRange(chargeIds, fromISO, toExclusiveISO)
-
-  if (chargeErr) throw new Error(`stripe_charges read (filtered): ${chargeErr.message}`)
-
-  return (chargeRows ?? []).map(r => ({
-    amount: sumByCharge.get(r.id as string) ?? 0,
-    created: r.created as string,
-  }))
+  return { rows: kept, currency }
 }
 
 export interface ActiveSubsAndMrrResult {
   activeSubs: number
   mrrCents: number
+  currency: string | null
 }
 
 const ACTIVE_STATUSES = ['active', 'trialing'] as const
@@ -171,29 +234,35 @@ export async function fetchActiveSubsAndMrr(
   stripeAccountId: string,
   productIds: string[] = [],
 ): Promise<ActiveSubsAndMrrResult> {
-  const { data, error } = await stripeRepo.findActiveSubscriptions(
-    stripeAccountId,
-    ACTIVE_STATUSES as unknown as string[],
+  const data = await fetchAllPages((from, to) =>
+    stripeRepo.findActiveSubscriptions(
+      stripeAccountId,
+      ACTIVE_STATUSES as unknown as string[],
+      { from, to },
+    ),
+  ).catch(err => {
+    throw new Error(`stripe_subscriptions read (mrr): ${String(err instanceof Error ? err.message : err)}`)
+  })
+
+  const matching = productIds.length === 0
+    ? data
+    : data.filter(r =>
+        subItemsTouchProducts((r.items as PersistedSubItem[] | null) ?? [], productIds),
+      )
+
+  // MRR is summed in the account's primary currency only (see currency.ts);
+  // the active-subs COUNT includes every currency.
+  const withAmounts = matching.map(r => ({
+    currency: String(r.currency ?? '').toLowerCase(),
+    amount: Number(r.monthly_amount_cents) || 0,
+  }))
+  const currency = pickPrimaryCurrency(
+    withAmounts,
+    await getAccountDefaultCurrency(stripeRepo, stripeAccountId),
   )
-
-  if (error) throw new Error(`stripe_subscriptions read (mrr): ${error.message}`)
-
-  const rows = data ?? []
-  if (productIds.length === 0) {
-    let mrr = 0
-    for (const r of rows) mrr += Number(r.monthly_amount_cents) || 0
-    return { activeSubs: rows.length, mrrCents: mrr }
-  }
-
-  let activeSubs = 0
-  let mrr = 0
-  for (const r of rows) {
-    const items = (r.items as PersistedSubItem[] | null) ?? []
-    if (!subItemsTouchProducts(items, productIds)) continue
-    activeSubs++
-    mrr += Number(r.monthly_amount_cents) || 0
-  }
-  return { activeSubs, mrrCents: mrr }
+  const { kept } = splitByCurrency(withAmounts, currency)
+  const mrr = kept.reduce((sum, r) => sum + r.amount, 0)
+  return { activeSubs: matching.length, mrrCents: mrr, currency }
 }
 
 export interface TopCustomerRow {
@@ -207,9 +276,10 @@ export interface TopCustomerRow {
 
 /**
  * Top N customers by gross revenue over [dateFrom, dateTo]. Reuses
- * `fetchAccountCharges` so the per-connection product filter applies for
- * free — the returned charge rows already have the right amount-attribution
- * shape regardless of whether a filter is active.
+ * `fetchAccountCharges` so the per-connection product filter and the
+ * primary-currency rule apply for free — the returned charge rows already
+ * have the right amount-attribution shape regardless of whether a filter
+ * is active.
  *
  * Charges with no `customer_id` (raw PaymentIntents made without a customer
  * attached) are skipped — they can't be aggregated by customer. They DO
@@ -224,56 +294,21 @@ export async function fetchTopCustomers(
   limit = 10,
   tz: string = 'UTC',
 ): Promise<TopCustomerRow[]> {
-  const fromISO = localMidnightUtc(dateFrom, tz).toISOString()
-  const toExclusiveISO = localMidnightUtc(addOneDay(dateTo), tz).toISOString()
+  // Same rows (paged, product-filtered, primary currency only) as the
+  // revenue tiles, so the list always agrees with them.
+  const { rows } = await fetchAccountCharges(
+    stripeRepo,
+    stripeAccountId,
+    dateFrom,
+    dateTo,
+    productIds,
+    tz,
+  )
 
   const sumByCustomer = new Map<string, number>()
-
-  if (productIds.length === 0) {
-    const { data, error } = await stripeRepo.findSucceededChargesWithCustomerInRange(
-      stripeAccountId,
-      fromISO,
-      toExclusiveISO,
-    )
-
-    if (error) throw new Error(`stripe_charges read (top customers): ${error.message}`)
-
-    for (const r of data ?? []) {
-      const cid = r.customer_id as string | null
-      if (!cid) continue
-      sumByCustomer.set(cid, (sumByCustomer.get(cid) ?? 0) + Number(r.amount))
-    }
-  } else {
-    const { data: liRows, error: liErr } = await stripeRepo.findLineItemsByAccountAndProducts(
-      stripeAccountId,
-      productIds,
-    )
-    if (liErr) throw new Error(`stripe_line_items read (top customers): ${liErr.message}`)
-    if (!liRows || liRows.length === 0) return []
-
-    const sumByCharge = new Map<string, number>()
-    for (const li of liRows) {
-      const cid = li.charge_id as string
-      sumByCharge.set(cid, (sumByCharge.get(cid) ?? 0) + Number(li.amount))
-    }
-
-    const chargeIds = Array.from(sumByCharge.keys())
-    const { data: chargeRows, error: chargeErr } =
-      await stripeRepo.findSucceededChargesWithCustomerByIdsInRange(
-        chargeIds,
-        fromISO,
-        toExclusiveISO,
-      )
-    if (chargeErr) {
-      throw new Error(`stripe_charges read (top customers, filtered): ${chargeErr.message}`)
-    }
-
-    for (const r of chargeRows ?? []) {
-      const cid = r.customer_id as string | null
-      if (!cid) continue
-      const amount = sumByCharge.get(r.id as string) ?? 0
-      sumByCustomer.set(cid, (sumByCustomer.get(cid) ?? 0) + amount)
-    }
+  for (const r of rows) {
+    if (!r.customerId) continue
+    sumByCustomer.set(r.customerId, (sumByCustomer.get(r.customerId) ?? 0) + r.amount)
   }
 
   if (sumByCustomer.size === 0) return []

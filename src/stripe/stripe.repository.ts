@@ -9,6 +9,7 @@ export class StripeRepository {
     id: string
     display_name: string | null
     livemode: boolean
+    default_currency?: string | null
   }) {
     return this.supabaseService
       .getClient()
@@ -126,13 +127,20 @@ export class StripeRepository {
       .upsert(rows, { onConflict: 'id' })
   }
 
-  findActiveSubscriptions(stripeAccountId: string, statuses: string[]) {
+  /** Paged — see the note above the revenue reads. */
+  findActiveSubscriptions(
+    stripeAccountId: string,
+    statuses: string[],
+    page: { from: number; to: number },
+  ) {
     return this.supabaseService
       .getClient()
       .from('stripe_subscriptions')
-      .select('id, monthly_amount_cents, items')
+      .select('id, monthly_amount_cents, currency, items')
       .eq('stripe_account_id', stripeAccountId)
       .in('status', statuses)
+      .order('id', { ascending: true })
+      .range(page.from, page.to)
   }
 
   countActiveSubscriptions(stripeAccountId: string, statuses: string[]) {
@@ -186,73 +194,64 @@ export class StripeRepository {
       .upsert(row, { onConflict: 'id' })
   }
 
+  // ── Revenue reads ────────────────────────────────────────────────────────
+  // Every query below feeds a total or a chart bucket, so each takes a
+  // `page` and orders by primary key: callers MUST loop with
+  // `fetchAllPages` (common/paginate.ts) — PostgREST caps an un-ranged
+  // response at 1,000 rows without any error.
+
   findSucceededChargesInRange(
     stripeAccountId: string,
     fromISO: string,
     toExclusiveISO: string,
+    page: { from: number; to: number },
   ) {
     return this.supabaseService
       .getClient()
       .from('stripe_charges')
-      .select('amount, created')
+      .select('id, amount, currency, created, customer_id')
       .eq('stripe_account_id', stripeAccountId)
       .eq('status', 'succeeded')
       .gte('created', fromISO)
       .lt('created', toExclusiveISO)
+      .order('id', { ascending: true })
+      .range(page.from, page.to)
   }
 
-  findSucceededChargesWithCustomerInRange(
+  /**
+   * Line items for `productIds` whose charge succeeded inside the range,
+   * with the charge's created / currency / customer embedded (inner join on
+   * the `charge_id` FK). Date-bounded server-side, so the row count scales
+   * with the range, not with the account's lifetime.
+   */
+  findSucceededLineItemsInRange(
     stripeAccountId: string,
+    productIds: string[],
     fromISO: string,
     toExclusiveISO: string,
+    page: { from: number; to: number },
   ) {
-    return this.supabaseService
-      .getClient()
-      .from('stripe_charges')
-      .select('amount, customer_id')
-      .eq('stripe_account_id', stripeAccountId)
-      .eq('status', 'succeeded')
-      .gte('created', fromISO)
-      .lt('created', toExclusiveISO)
-  }
-
-  findSucceededChargesByIdsInRange(
-    chargeIds: string[],
-    fromISO: string,
-    toExclusiveISO: string,
-  ) {
-    return this.supabaseService
-      .getClient()
-      .from('stripe_charges')
-      .select('id, created')
-      .in('id', chargeIds)
-      .eq('status', 'succeeded')
-      .gte('created', fromISO)
-      .lt('created', toExclusiveISO)
-  }
-
-  findSucceededChargesWithCustomerByIdsInRange(
-    chargeIds: string[],
-    fromISO: string,
-    toExclusiveISO: string,
-  ) {
-    return this.supabaseService
-      .getClient()
-      .from('stripe_charges')
-      .select('id, customer_id')
-      .in('id', chargeIds)
-      .eq('status', 'succeeded')
-      .gte('created', fromISO)
-      .lt('created', toExclusiveISO)
-  }
-
-  findLineItemsByAccountAndProducts(stripeAccountId: string, productIds: string[]) {
     return this.supabaseService
       .getClient()
       .from('stripe_line_items')
-      .select('charge_id, amount')
+      .select('id, charge_id, amount, stripe_charges!inner(created, currency, customer_id, status)')
       .eq('stripe_account_id', stripeAccountId)
       .in('product_id', productIds)
+      .eq('stripe_charges.status', 'succeeded')
+      .gte('stripe_charges.created', fromISO)
+      .lt('stripe_charges.created', toExclusiveISO)
+      .order('id', { ascending: true })
+      .range(page.from, page.to)
+  }
+
+  /** `default_currency` of the account; null when unknown or the column isn't there yet. */
+  findAccountDefaultCurrency(id: string) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_accounts')
+      .select('default_currency')
+      .eq('id', id)
+      .maybeSingle()
   }
 
   deleteLineItemsByChargeId(chargeId: string) {
