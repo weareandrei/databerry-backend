@@ -17,6 +17,7 @@ import {
   UnsafeUrlError,
 } from '../../common/safe-outbound-url'
 import { PHC_KEY_MESSAGE, rejectedKeyMessage } from './verify'
+import { listScopedPosthogProjects } from './scoped-projects'
 
 /**
  * One-shot project lookup used by the PostHog connection flow.
@@ -95,6 +96,14 @@ export class PosthogConnectionController {
       // the key, and region mismatch — in plain language so the
       // frontend can show this verbatim without a translation layer.
       if (res.status === 401 || res.status === 403) {
+        // A key limited to specific projects can't use this org-wide list
+        // but can read those projects one by one — list them that way.
+        const scoped = await listScopedPosthogProjects(host, apiKey).catch(err => {
+          this.logger.warn(`PostHog scoped-project fallback failed: ${String(err)}`)
+          return null
+        })
+        if (scoped) return { projects: scoped }
+
         // PostHog's own reason (wrong key, missing scope, key limited to
         // other projects…) is the most useful thing we can show, so pass
         // it through after our checklist — but only from PostHog Cloud. A
