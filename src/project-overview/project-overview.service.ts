@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common'
 import { SupabaseService } from '../supabase/supabase.service'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { ConnectionHealthService } from '../connections/connection-health.service'
-import { ConnectionScopeService } from '../connections/connection-scope'
+import { ConnectionScopeService, type ScopedConnection } from '../connections/connection-scope'
 import { StripeRepository } from '../stripe/stripe.repository'
 import { ProjectsRepository } from '../projects/projects.repository'
 import { ProjectSettingsService } from '../project-settings/project-settings.service'
@@ -98,12 +98,19 @@ export class ProjectOverviewService {
    * state. The rules (preferred connection, then project-scoped GA, then
    * project-scoped PostHog; Common only via the preference) live in
    * `connections/connection-scope.ts` — see 'traffic' there.
+   * `preferred` is passed through when the caller already loaded it.
    */
   private async pickTrafficProvider(
     userId: string,
     projectId: string,
+    preferred?: ScopedConnection | null,
   ): Promise<TrafficProvider | null> {
-    const [first] = await this.scope.resolveProjectConnections(userId, projectId, 'traffic')
+    const [first] = await this.scope.resolveProjectConnections(
+      userId,
+      projectId,
+      'traffic',
+      preferred,
+    )
     if (!first) return null
     return { type: first.type as TrafficProvider['type'], connectionId: first.id }
   }
@@ -214,7 +221,7 @@ export class ProjectOverviewService {
     return fetchWorkspaceTotals(
       this.deps,
       this.projectsRepository,
-      (u, p) => this.pickTrafficProvider(u, p),
+      (u, p, preferred) => this.pickTrafficProvider(u, p, preferred),
       userId,
       dateFrom,
       dateTo,

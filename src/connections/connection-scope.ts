@@ -117,11 +117,17 @@ export class ConnectionScopeService {
    * (rules in the module doc). For 'traffic' the list is in priority
    * order and callers use the first entry; for the others it's oldest
    * first. Throws on a database error.
+   *
+   * `preferred` (traffic only): the user's preferred traffic connection
+   * when the caller already loaded it via `preferredTrafficConnection` —
+   * lets a caller resolving many projects read user settings once instead
+   * of once per project. Omit it to have it looked up here.
    */
   async resolveProjectConnections(
     userId: string,
     projectId: string,
     purpose: ConnectionPurpose,
+    preferred?: ScopedConnection | null,
   ): Promise<ScopedConnection[]> {
     // projectId ends up in a PostgREST filter string — only ever a UUID.
     if (!UUID.test(projectId)) return []
@@ -141,10 +147,15 @@ export class ConnectionScopeService {
     const rows = (data ?? []) as ScopedConnection[]
 
     if (purpose !== 'traffic') return rows
-    return orderTrafficCandidates(rows, await this.preferredTrafficConnection(userId), projectId)
+    return orderTrafficCandidates(
+      rows,
+      preferred !== undefined ? preferred : await this.preferredTrafficConnection(userId),
+      projectId,
+    )
   }
 
-  private async preferredTrafficConnection(userId: string): Promise<ScopedConnection | null> {
+  /** The user's preferred traffic connection (from user settings), or null. */
+  async preferredTrafficConnection(userId: string): Promise<ScopedConnection | null> {
     const { preferredTrafficConnectionId } = await this.userSettings.get(userId)
     if (!preferredTrafficConnectionId) return null
     const { data, error } = await this.supabaseService

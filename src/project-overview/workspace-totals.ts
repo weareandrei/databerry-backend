@@ -1,3 +1,4 @@
+import type { ScopedConnection } from '../connections/connection-scope'
 import type { ProjectsRepository } from '../projects/projects.repository'
 import type { TrafficProvider } from './overview-types'
 import type { OverviewDeps } from './provider-call'
@@ -19,7 +20,11 @@ import { fetchStripeRevenueForWorkspace } from './revenue/stripe-revenue'
 export async function fetchWorkspaceTotals(
   deps: OverviewDeps,
   projectsRepository: ProjectsRepository,
-  pickTrafficProvider: (userId: string, projectId: string) => Promise<TrafficProvider | null>,
+  pickTrafficProvider: (
+    userId: string,
+    projectId: string,
+    preferred: ScopedConnection | null,
+  ) => Promise<TrafficProvider | null>,
   userId: string,
   dateFrom: string,
   dateTo: string,
@@ -35,20 +40,35 @@ export async function fetchWorkspaceTotals(
     return { totalVisitors: 0, totalRevenue: 0, revenueCurrency: null }
   }
 
-  const seenTrafficConnections = new Set<string>()
-  let totalVisitors = 0
+  const projectList = projects ?? []
+  // The preferred traffic connection comes from user settings, which are
+  // the same for every project — read them once, not once per project.
+  const preferred =
+    projectList.length > 0 ? await deps.scope.preferredTrafficConnection(userId) : null
 
-  for (const project of projects ?? []) {
-    const projectId = project.id as string
-    const provider = await pickTrafficProvider(userId, projectId)
+  // Resolve every project's provider in parallel, then dedup in project
+  // order so the result matches the old one-by-one loop.
+  const providers = await Promise.all(
+    projectList.map(project => pickTrafficProvider(userId, project.id as string, preferred)),
+  )
+  const seenTrafficConnections = new Set<string>()
+  const distinctProviders: TrafficProvider[] = []
+  for (const provider of providers) {
     if (!provider || seenTrafficConnections.has(provider.connectionId)) continue
     seenTrafficConnections.add(provider.connectionId)
-
-    const n = await fetchVisitorsTotal(deps, provider, dateFrom, dateTo, tz)
-    if (n != null) totalVisitors += n
+    distinctProviders.push(provider)
   }
 
-  const revenue = await fetchStripeRevenueForWorkspace(deps, userId, dateFrom, dateTo, tz)
+  // Visitors per distinct connection and the Stripe revenue are
+  // independent — fetch them all at once.
+  const [visitorCounts, revenue] = await Promise.all([
+    Promise.all(distinctProviders.map(p => fetchVisitorsTotal(deps, p, dateFrom, dateTo, tz))),
+    fetchStripeRevenueForWorkspace(deps, userId, dateFrom, dateTo, tz),
+  ])
+  let totalVisitors = 0
+  for (const n of visitorCounts) {
+    if (n != null) totalVisitors += n
+  }
 
   // `revenueCurrency` is additive on the wire (lower-case ISO code).
   return { totalVisitors, totalRevenue: revenue.total, revenueCurrency: revenue.currency }

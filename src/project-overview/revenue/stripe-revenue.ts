@@ -56,49 +56,20 @@ export async function fetchStripeRevenueForProject(
 
   if (!conns || conns.length === 0) return { currency: null, buckets: [] }
 
+  const { currency, accepted } = await collectStripeRevenue(
+    deps,
+    conns,
+    dateFrom,
+    dateTo,
+    gran,
+    tz,
+    '',
+  )
+
   const merged = new Map<number, number>()
-  const accountsCoveredUnfiltered = new Set<string>()
-  // Accounts in a different primary currency than the first one are
-  // left out rather than added (no FX — see stripe/views/currency.ts).
-  let currency: string | null = null
-
-  for (const c of conns) {
-    try {
-      const accountId = await getStripeAccountIdForConnection(
-        deps.connectionsRepository,
-        c.id as string,
-      )
-      if (!accountId) continue
-
-      const productFilter = await getConnectionProductFilter(
-        deps.connectionsRepository,
-        c.id as string,
-      )
-
-      if (productFilter.length === 0) {
-        // Unfiltered = "all products". Avoid double-counting if two
-        // unfiltered connections cover the same account.
-        if (accountsCoveredUnfiltered.has(accountId)) continue
-        accountsCoveredUnfiltered.add(accountId)
-      }
-
-      const res = await fetchStripeRevenueByBucketFromStorage(
-        deps.stripeRepository,
-        accountId,
-        dateFrom,
-        dateTo,
-        gran,
-        productFilter,
-        tz,
-      )
-      if (!acceptRevenueCurrency(deps.logger, currency, res.currency, c.id as string)) continue
-      currency = currency ?? res.currency
-
-      for (const r of res.buckets) {
-        merged.set(r.bucketUnix, (merged.get(r.bucketUnix) ?? 0) + r.value)
-      }
-    } catch (err) {
-      deps.logger.warn(`Stripe connection ${c.id} failed: ${String(err)}`)
+  for (const buckets of accepted) {
+    for (const r of buckets) {
+      merged.set(r.bucketUnix, (merged.get(r.bucketUnix) ?? 0) + r.value)
     }
   }
   return {
@@ -148,46 +119,112 @@ export async function fetchStripeRevenueForWorkspace(
   // Daily buckets are enough — we only need the period sum, not the
   // chart series. Using 'daily' keeps the storage query cheap.
   const gran: BucketGranularity = 'daily'
+  const { currency, accepted } = await collectStripeRevenue(
+    deps,
+    conns,
+    dateFrom,
+    dateTo,
+    gran,
+    tz,
+    ' (workspace)',
+  )
   let sumCents = 0
-  let currency: string | null = null
-  const accountsCoveredUnfiltered = new Set<string>()
-
-  for (const c of conns) {
-    try {
-      const accountId = await getStripeAccountIdForConnection(
-        deps.connectionsRepository,
-        c.id as string,
-      )
-      if (!accountId) continue
-
-      const productFilter = await getConnectionProductFilter(
-        deps.connectionsRepository,
-        c.id as string,
-      )
-
-      if (productFilter.length === 0) {
-        if (accountsCoveredUnfiltered.has(accountId)) continue
-        accountsCoveredUnfiltered.add(accountId)
-      }
-
-      const res = await fetchStripeRevenueByBucketFromStorage(
-        deps.stripeRepository,
-        accountId,
-        dateFrom,
-        dateTo,
-        gran,
-        productFilter,
-        tz,
-      )
-      if (!acceptRevenueCurrency(deps.logger, currency, res.currency, c.id as string)) continue
-      currency = currency ?? res.currency
-      for (const r of res.buckets) sumCents += r.value
-    } catch (err) {
-      deps.logger.warn(`Stripe connection ${c.id} failed (workspace): ${String(err)}`)
-    }
+  for (const buckets of accepted) {
+    for (const r of buckets) sumCents += r.value
   }
 
   // Minor → major units. /100 is right for two-decimal currencies; zero-
   // decimal ones (JPY, KRW…) would need /1 — not handled yet.
   return { total: sumCents / 100, currency }
+}
+
+/**
+ * The per-connection pipeline both revenue totals share: resolve each
+ * connection's Stripe account + product filter, dedup unfiltered
+ * connections per account, fetch the stored revenue, and keep only
+ * accounts in the first accepted currency. The lookups and the storage
+ * fetches are independent per connection, so each stage runs them in
+ * parallel; the dedup and currency decisions are then made in connection
+ * order, exactly as a sequential loop would. A connection that throws is
+ * logged (`failureSuffix` tags the log line) and skipped.
+ */
+async function collectStripeRevenue(
+  deps: OverviewDeps,
+  conns: { id: unknown }[],
+  dateFrom: string,
+  dateTo: string,
+  gran: BucketGranularity,
+  tz: string,
+  failureSuffix: string,
+): Promise<{ currency: string | null; accepted: RevenueBuckets['buckets'][] }> {
+  const warnFailed = (connectionId: unknown, err: unknown) =>
+    deps.logger.warn(
+      `Stripe connection ${String(connectionId)} failed${failureSuffix}: ${String(err)}`,
+    )
+
+  const resolved = await Promise.all(
+    conns.map(async c => {
+      try {
+        const accountId = await getStripeAccountIdForConnection(
+          deps.connectionsRepository,
+          c.id as string,
+        )
+        if (!accountId) return null
+
+        const productFilter = await getConnectionProductFilter(
+          deps.connectionsRepository,
+          c.id as string,
+        )
+        return { connectionId: c.id as string, accountId, productFilter }
+      } catch (err) {
+        warnFailed(c.id, err)
+        return null
+      }
+    }),
+  )
+
+  const accountsCoveredUnfiltered = new Set<string>()
+  const selected: { connectionId: string; accountId: string; productFilter: string[] }[] = []
+  for (const r of resolved) {
+    if (!r) continue
+    if (r.productFilter.length === 0) {
+      // Unfiltered = "all products". Avoid double-counting if two
+      // unfiltered connections cover the same account.
+      if (accountsCoveredUnfiltered.has(r.accountId)) continue
+      accountsCoveredUnfiltered.add(r.accountId)
+    }
+    selected.push(r)
+  }
+
+  const fetched = await Promise.all(
+    selected.map(async ({ connectionId, accountId, productFilter }) => {
+      try {
+        const res = await fetchStripeRevenueByBucketFromStorage(
+          deps.stripeRepository,
+          accountId,
+          dateFrom,
+          dateTo,
+          gran,
+          productFilter,
+          tz,
+        )
+        return { connectionId, res }
+      } catch (err) {
+        warnFailed(connectionId, err)
+        return null
+      }
+    }),
+  )
+
+  // Accounts in a different primary currency than the first one are
+  // left out rather than added (no FX — see stripe/views/currency.ts).
+  let currency: string | null = null
+  const accepted: RevenueBuckets['buckets'][] = []
+  for (const f of fetched) {
+    if (!f) continue
+    if (!acceptRevenueCurrency(deps.logger, currency, f.res.currency, f.connectionId)) continue
+    currency = currency ?? f.res.currency
+    accepted.push(f.res.buckets)
+  }
+  return { currency, accepted }
 }
