@@ -1,8 +1,10 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { randomBytes } from 'crypto'
 import { ConnectionsRepository } from '../../connections/connections.repository'
+import { ConnectionHealthService } from '../../connections/connection-health.service'
 import {
   ConnectionMissingException,
+  ConnectionNeedsSetupException,
   IntegrationReauthRequiredException,
   IntegrationUpstreamException,
 } from '../../common/integration-errors'
@@ -39,6 +41,7 @@ export class GoogleAnalyticsOAuthService {
 
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
+    private readonly health: ConnectionHealthService,
     private readonly gaRepository: GoogleAnalyticsRepository,
   ) {}
 
@@ -245,22 +248,31 @@ export class GoogleAnalyticsOAuthService {
           this.logger.warn(
             `GA refresh upstream error (${err.status}) for ${connectionId}: ${detail.slice(0, 200)}`,
           )
-          throw new IntegrationUpstreamException(
-            'google_analytics',
+          throw await this.refreshFailed(
             connectionId,
-            `Google token endpoint returned ${err.status}`,
+            new IntegrationUpstreamException(
+              'google_analytics',
+              connectionId,
+              `Google token endpoint returned ${err.status}`,
+            ),
           )
         }
         this.logger.warn(
           `GA refresh failed for connection ${connectionId} (${err.status}): ${detail.slice(0, 200)}`,
         )
-        throw new IntegrationReauthRequiredException('google_analytics', connectionId)
+        throw await this.refreshFailed(
+          connectionId,
+          new IntegrationReauthRequiredException('google_analytics', connectionId),
+        )
       }
       this.logger.warn(`GA refresh network error for ${connectionId}: ${String(err)}`)
-      throw new IntegrationUpstreamException(
-        'google_analytics',
+      throw await this.refreshFailed(
         connectionId,
-        'Could not reach Google token endpoint',
+        new IntegrationUpstreamException(
+          'google_analytics',
+          connectionId,
+          'Could not reach Google token endpoint',
+        ),
       )
     }
     const newExpiry = new Date(Date.now() + tokens.expires_in * 1000).toISOString()
@@ -277,16 +289,32 @@ export class GoogleAnalyticsOAuthService {
     this.logger.log(
       `✓ Refreshed GA token for ${connectionId} (expires_in=${tokens.expires_in}s, new_expiry=${newExpiry})`,
     )
+    await this.health.markOk(connectionId)
     return tokens.access_token
+  }
+
+  /** Record a failed refresh on the connection's health; returns `err` to throw. */
+  private async refreshFailed(connectionId: string, err: Error): Promise<Error> {
+    await this.health.markFailure(connectionId, err)
+    return err
+  }
+
+  /** Callers that just used a token successfully report it here. */
+  async markHealthy(connectionId: string): Promise<void> {
+    await this.health.markOk(connectionId)
   }
 
   async getPropertyId(connectionId: string): Promise<string> {
     const { data } = await this.gaRepository.findPropertyId(connectionId)
 
     if (!data?.property_id) {
-      throw new NotFoundException(
+      // Typed so health records `needs_setup` (not a generic error); still a 404.
+      const err = new ConnectionNeedsSetupException(
+        connectionId,
         'No GA4 property configured for this connection. Select a property first.',
       )
+      await this.health.markFailure(connectionId, err)
+      throw err
     }
     return data.property_id as string
   }

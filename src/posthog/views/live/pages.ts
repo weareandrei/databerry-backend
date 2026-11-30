@@ -56,6 +56,8 @@ export async function fetchPosthogPagesList(
     return rows
   } catch (err) {
     logger.error(`PostHog pages query failed: ${String(err)}`)
-    return []
+    // Rethrown: an empty result must not stand in for a failed query —
+    // callers decide (and record connection health).
+    throw err
   }
 }

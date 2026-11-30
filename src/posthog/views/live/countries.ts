@@ -70,6 +70,8 @@ export async function fetchPosthogCountriesList(
     return rows
   } catch (err) {
     logger.error(`PostHog countries query failed: ${String(err)}`)
-    return []
+    // Rethrown: an empty result must not stand in for a failed query —
+    // callers decide (and record connection health).
+    throw err
   }
 }

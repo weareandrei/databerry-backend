@@ -3,6 +3,7 @@ import {
   ConnectionsRepository,
   stripeCredentialTableForType,
 } from '../../connections/connections.repository'
+import { ConnectionHealthService } from '../../connections/connection-health.service'
 import { StripeRepository } from '../stripe.repository'
 import { ensureSyncedThrough, type StripeSyncRepos, type SyncResult } from './ensure-synced.helper'
 
@@ -75,6 +76,7 @@ export class StripeLiveSyncService {
 
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
+    private readonly health: ConnectionHealthService,
     private readonly stripeRepository: StripeRepository,
   ) {}
 
@@ -82,6 +84,7 @@ export class StripeLiveSyncService {
     return {
       stripe: this.stripeRepository,
       connections: this.connectionsRepository,
+      health: this.health,
     }
   }
 

@@ -125,7 +125,9 @@ export async function fetchPosthogSourcesByBucket(
     return rows.reverse()
   } catch (err) {
     logger.error(`PostHog sources query failed: ${String(err)}`)
-    return []
+    // Rethrown: an empty result must not stand in for a failed query —
+    // callers decide (and record connection health).
+    throw err
   }
 }
 
@@ -161,7 +163,9 @@ export async function fetchPosthogVisitorsTotal(
     return Number(json.results?.[0]?.[0]) || 0
   } catch (err) {
     logger.error(`PostHog visitors-total query failed: ${String(err)}`)
-    return 0
+    // Rethrown: an empty result must not stand in for a failed query —
+    // callers decide (and record connection health).
+    throw err
   }
 }
 
@@ -199,7 +203,9 @@ export async function fetchPosthogEventCountByBucket(
       .reverse()
   } catch (err) {
     logger.error(`PostHog event-count query failed: ${String(err)}`)
-    return []
+    // Rethrown: an empty result must not stand in for a failed query —
+    // callers decide (and record connection health).
+    throw err
   }
 }
 
@@ -215,6 +221,8 @@ export async function listPosthogEventNames(
     return (json.results ?? []).map(r => r.name)
   } catch (err) {
     logger.warn(`PostHog event definitions fetch error: ${String(err)}`)
-    return []
+    // Rethrown: an empty result must not stand in for a failed query —
+    // callers decide (and record connection health).
+    throw err
   }
 }

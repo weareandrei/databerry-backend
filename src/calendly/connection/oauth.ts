@@ -1,6 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { createHash, randomBytes } from 'crypto'
 import { ConnectionsRepository } from '../../connections/connections.repository'
+import { ConnectionHealthService } from '../../connections/connection-health.service'
 import {
   ConnectionMissingException,
   IntegrationReauthRequiredException,
@@ -29,6 +30,7 @@ export class CalendlyOAuthService {
 
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
+    private readonly health: ConnectionHealthService,
     private readonly calendlyRepository: CalendlyRepository,
   ) {}
 
@@ -205,22 +207,31 @@ export class CalendlyOAuthService {
           this.logger.warn(
             `Calendly refresh upstream error (${err.status}) for ${connectionId}: ${detail.slice(0, 200)}`,
           )
-          throw new IntegrationUpstreamException(
-            'calendly',
+          throw await this.refreshFailed(
             connectionId,
-            `Calendly token endpoint returned ${err.status}`,
+            new IntegrationUpstreamException(
+              'calendly',
+              connectionId,
+              `Calendly token endpoint returned ${err.status}`,
+            ),
           )
         }
         this.logger.warn(
           `Calendly refresh failed for connection ${connectionId} (${err.status}): ${detail.slice(0, 200)}`,
         )
-        throw new IntegrationReauthRequiredException('calendly', connectionId)
+        throw await this.refreshFailed(
+          connectionId,
+          new IntegrationReauthRequiredException('calendly', connectionId),
+        )
       }
       this.logger.warn(`Calendly refresh network error for ${connectionId}: ${String(err)}`)
-      throw new IntegrationUpstreamException(
-        'calendly',
+      throw await this.refreshFailed(
         connectionId,
-        'Could not reach Calendly token endpoint',
+        new IntegrationUpstreamException(
+          'calendly',
+          connectionId,
+          'Could not reach Calendly token endpoint',
+        ),
       )
     }
 
@@ -236,7 +247,19 @@ export class CalendlyOAuthService {
       expires_at: newExpiresAt,
     })
 
+    await this.health.markOk(connectionId)
     return tokens.access_token
+  }
+
+  /** Record a failed refresh on the connection's health; returns `err` to throw. */
+  private async refreshFailed(connectionId: string, err: Error): Promise<Error> {
+    await this.health.markFailure(connectionId, err)
+    return err
+  }
+
+  /** Callers that just used a token successfully report it here. */
+  async markHealthy(connectionId: string): Promise<void> {
+    await this.health.markOk(connectionId)
   }
 
   async getUserUri(connectionId: string): Promise<string> {

@@ -1,6 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { randomBytes } from 'crypto'
 import { ConnectionsRepository } from '../../connections/connections.repository'
+import { ConnectionHealthService } from '../../connections/connection-health.service'
 import {
   ConnectionMissingException,
   IntegrationReauthRequiredException,
@@ -64,6 +65,7 @@ export class SentryOAuthService {
 
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
+    private readonly health: ConnectionHealthService,
     private readonly sentryRepository: SentryRepository,
   ) {}
 
@@ -283,30 +285,42 @@ export class SentryOAuthService {
           this.logger.warn(
             `Sentry refresh upstream error (${err.status}) for ${connectionId}: ${detail.slice(0, 200)}`,
           )
-          throw new IntegrationUpstreamException(
-            'sentry',
+          throw await this.refreshFailed(
             connectionId,
-            `Sentry token endpoint returned ${err.status}`,
+            new IntegrationUpstreamException(
+              'sentry',
+              connectionId,
+              `Sentry token endpoint returned ${err.status}`,
+            ),
           )
         }
         this.logger.warn(
           `Sentry refresh failed for connection ${connectionId} (${err.status}): ${detail.slice(0, 200)}`,
         )
-        throw new IntegrationReauthRequiredException('sentry', connectionId)
+        throw await this.refreshFailed(
+          connectionId,
+          new IntegrationReauthRequiredException('sentry', connectionId),
+        )
       }
       this.logger.warn(`Sentry refresh network error for ${connectionId}: ${String(err)}`)
-      throw new IntegrationUpstreamException(
-        'sentry',
+      throw await this.refreshFailed(
         connectionId,
-        'Could not reach Sentry token endpoint',
+        new IntegrationUpstreamException(
+          'sentry',
+          connectionId,
+          'Could not reach Sentry token endpoint',
+        ),
       )
     }
     const newExpiresAt = tokens.expires_at ?? tokens.expiresAt
     if (!newExpiresAt) {
-      throw new IntegrationUpstreamException(
-        'sentry',
+      throw await this.refreshFailed(
         connectionId,
-        'Sentry refresh response missing expires_at',
+        new IntegrationUpstreamException(
+          'sentry',
+          connectionId,
+          'Sentry refresh response missing expires_at',
+        ),
       )
     }
 
@@ -317,7 +331,19 @@ export class SentryOAuthService {
       expires_at: newExpiresAt,
     })
 
+    await this.health.markOk(connectionId)
     return tokens.token
+  }
+
+  /** Record a failed refresh on the connection's health; returns `err` to throw. */
+  private async refreshFailed(connectionId: string, err: Error): Promise<Error> {
+    await this.health.markFailure(connectionId, err)
+    return err
+  }
+
+  /** Callers that just used a token successfully report it here. */
+  async markHealthy(connectionId: string): Promise<void> {
+    await this.health.markOk(connectionId)
   }
 
   async getOrgSlug(connectionId: string): Promise<string> {

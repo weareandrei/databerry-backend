@@ -1119,8 +1119,13 @@ export class ProjectOverviewService {
     if (conn.type === 'posthog') {
       const ph = await getPosthogCredentials(connectionId, this.posthogCredentialsService)
       if (!ph) return { events: [] }
-      const names = await listPosthogEventNames(new PosthogApiClient(ph), this.logger)
-      return { events: names.map(name => ({ name })) }
+      try {
+        const names = await listPosthogEventNames(new PosthogApiClient(ph), this.logger)
+        return { events: names.map(name => ({ name })) }
+      } catch {
+        // Picker degrades to "no events" (the previous behaviour).
+        return { events: [] }
+      }
     }
 
     // GA event names are a property — we don't enumerate them for now.

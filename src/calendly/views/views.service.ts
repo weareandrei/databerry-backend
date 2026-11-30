@@ -33,6 +33,7 @@ export class CalendlyViewsService {
     const userUri = await this.oauthService.getUserUri(connectionId)
 
     const value = await computeMeetingsRange(token, connectionId, userUri, from, to, tzLit)
+    await this.oauthService.markHealthy(connectionId)
 
     if (isSingleDay) {
       await this.viewsService.upsertValue(connectionId, viewType, value, from)
@@ -55,6 +56,8 @@ export class CalendlyViewsService {
     const token = await this.oauthService.ensureFreshToken(connectionId)
     const userUri = await this.oauthService.getUserUri(connectionId)
 
-    return computeMeetingsList(token, connectionId, userUri, this.logger, dateFrom, dateTo, tz)
+    const meetings = await computeMeetingsList(token, connectionId, userUri, this.logger, dateFrom, dateTo, tz)
+    await this.oauthService.markHealthy(connectionId)
+    return meetings
   }
 }

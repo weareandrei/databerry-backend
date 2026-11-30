@@ -35,6 +35,8 @@ export class GoogleAnalyticsPropertiesService {
       prop.displayName,
     )
     if (error) throw new Error(`Failed to save GA property: ${error.message}`)
+    // A selected property clears `needs_setup`.
+    await this.oauthService.markHealthy(connectionId)
 
     this.logger.log(`Saved GA property ${propertyId} (${prop.displayName}) for connection ${connectionId}`)
   }

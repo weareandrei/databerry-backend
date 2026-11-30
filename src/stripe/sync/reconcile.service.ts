@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { Cron } from '@nestjs/schedule'
 import { ConnectionsRepository } from '../../connections/connections.repository'
+import { ConnectionHealthService } from '../../connections/connection-health.service'
 import { CronLockService } from '../../common/cron-lock.service'
 import { StripeRepository } from '../stripe.repository'
 import { ensureSyncedThrough, type StripeSyncRepos } from './ensure-synced.helper'
@@ -14,6 +15,7 @@ export class StripeReconcileService {
   constructor(
     private readonly stripeRepository: StripeRepository,
     private readonly connectionsRepository: ConnectionsRepository,
+    private readonly health: ConnectionHealthService,
     private readonly cronLock: CronLockService,
   ) {}
 
@@ -21,6 +23,7 @@ export class StripeReconcileService {
     return {
       stripe: this.stripeRepository,
       connections: this.connectionsRepository,
+      health: this.health,
     }
   }
 

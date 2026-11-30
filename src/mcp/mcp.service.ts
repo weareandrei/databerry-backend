@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { ConnectionsRepository } from '../connections/connections.repository'
+import { ConnectionHealthService } from '../connections/connection-health.service'
 import { decryptForUser } from '../common/crypto/encryption'
 import {
   McpClient,
@@ -27,7 +28,10 @@ import {
 export class McpService {
   private readonly logger = new Logger(McpService.name)
 
-  constructor(private readonly connectionsRepository: ConnectionsRepository) {}
+  constructor(
+    private readonly connectionsRepository: ConnectionsRepository,
+    private readonly health: ConnectionHealthService,
+  ) {}
 
   async listForUser(userId: string): Promise<Array<{
     connectionId: string
@@ -96,12 +100,15 @@ export class McpService {
       const config = await this.hydrateConfig(connectionId, userId)
       const client = new McpClient(config)
       await client.initialize()
-      return await client.listTools()
+      const tools = await client.listTools()
+      await this.health.markOk(connectionId)
+      return tools
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       this.logger.warn(
         `mcpListTools failed (connection=${connectionId}): ${message}`,
       )
+      await this.health.markFailure(connectionId, err)
       return []
     }
   }
@@ -114,8 +121,20 @@ export class McpService {
   ): Promise<unknown> {
     const config = await this.hydrateConfig(connectionId, userId)
     const client = new McpClient(config)
-    await client.initialize()
-    return client.callTool(toolName, args)
+    try {
+      await client.initialize()
+      const result = await client.callTool(toolName, args)
+      await this.health.markOk(connectionId)
+      return result
+    } catch (err) {
+      // A JSON-RPC error from the tool itself still means the server is up
+      // and accepted our credentials — only transport / HTTP / auth
+      // failures say something about the connection.
+      if (!(err instanceof Error && /^MCP server rejected the request/.test(err.message))) {
+        await this.health.markFailure(connectionId, err)
+      }
+      throw err
+    }
   }
 }
 

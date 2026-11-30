@@ -506,6 +506,12 @@ export class ConnectionsService {
       vercelProjectName: vercelRow?.project_name ?? null,
       mcpServerUrl: mcpRow?.server_url ?? null,
       mcpAuthType: mcpRow?.auth_type ?? null,
+      // Health (scripts/2026-12-connection-health.sql). The list query
+      // selects `*`, so these are simply null until the script is applied.
+      status: (row.status as string | null | undefined) ?? null,
+      lastError: (row.last_error as string | null | undefined) ?? null,
+      lastOkAt: (row.last_ok_at as string | null | undefined) ?? null,
+      lastErrorAt: (row.last_error_at as string | null | undefined) ?? null,
     }
   }
 }

@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { ConnectionsRepository } from '../../connections/connections.repository'
+import { ConnectionHealthService } from '../../connections/connection-health.service'
 import { StripeRepository } from '../stripe.repository'
 import { StripeApiClient } from '../stripe-api.client'
 import { ensureSyncedThrough, type StripeSyncRepos } from './ensure-synced.helper'
@@ -56,12 +57,14 @@ export class StripeBackfillService {
   constructor(
     private readonly stripeRepository: StripeRepository,
     private readonly connectionsRepository: ConnectionsRepository,
+    private readonly health: ConnectionHealthService,
   ) {}
 
   private syncRepos(): StripeSyncRepos {
     return {
       stripe: this.stripeRepository,
       connections: this.connectionsRepository,
+      health: this.health,
     }
   }
 

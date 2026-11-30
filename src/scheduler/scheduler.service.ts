@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { Cron } from '@nestjs/schedule'
 import { ConnectionsRepository } from '../connections/connections.repository'
+import { ConnectionHealthService } from '../connections/connection-health.service'
 import { StripeRepository } from '../stripe/stripe.repository'
 import { ViewsRepository } from '../views/views.repository'
 import { PosthogCredentialsService } from '../posthog/connection/credentials'
@@ -37,6 +38,7 @@ export class SchedulerService {
     private readonly stripeRepository: StripeRepository,
     private readonly userTimezone: UserTimezoneService,
     private readonly cronLock: CronLockService,
+    private readonly health: ConnectionHealthService,
   ) {}
 
   /**
@@ -128,8 +130,10 @@ export class SchedulerService {
         eventName,
         ...dateRangeValues(day, day),
       })) as { results?: [[number]] }
+      await this.health.markOk(connectionId)
       return String(json.results?.[0]?.[0] ?? 0)
     } catch (err) {
+      await this.health.markFailure(connectionId, err)
       throw new Error(`PostHog query API: ${String(err)}`)
     }
   }

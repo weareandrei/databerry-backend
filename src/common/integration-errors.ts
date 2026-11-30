@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus } from '@nestjs/common'
+import { HttpException, HttpStatus, NotFoundException } from '@nestjs/common'
 
 /**
  * The set of integrations that can produce auth/upstream errors with a
@@ -128,6 +128,22 @@ export class ConnectionMissingException extends HttpException {
     }
     super(payload, HttpStatus.GONE)
     this.integration = integration
+    this.connectionId = connectionId
+  }
+}
+
+/**
+ * Thrown when a connection exists and its credentials work, but it isn't
+ * configured enough to answer queries yet — today: a Google Analytics
+ * connection with no GA4 property selected. Still a 404 on the wire (the
+ * pre-existing behaviour of `getPropertyId`), but typed so connection
+ * health can record `needs_setup` instead of a generic error.
+ */
+export class ConnectionNeedsSetupException extends NotFoundException {
+  readonly connectionId: string
+
+  constructor(connectionId: string, message: string) {
+    super(message)
     this.connectionId = connectionId
   }
 }

@@ -36,6 +36,8 @@ export class SentryViewsService {
     const token = await this.oauthService.ensureFreshToken(connectionId)
     const orgSlug = await this.oauthService.getOrgSlug(connectionId)
 
-    return new SentryApiClient(token, connectionId).listIssues(orgSlug, period, sort)
+    const issues = await new SentryApiClient(token, connectionId).listIssues(orgSlug, period, sort)
+    await this.oauthService.markHealthy(connectionId)
+    return issues
   }
 }

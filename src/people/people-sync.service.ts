@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common'
 import { ConnectionsRepository } from '../connections/connections.repository'
+import { ConnectionHealthService } from '../connections/connection-health.service'
 import { PeopleRepository } from './people.repository'
 import { PeopleSyncStatus } from './sync-status'
 import { StripeSync } from './sync-connectors/stripe.sync'
@@ -44,6 +45,7 @@ export class PeopleSyncService {
     private readonly peopleRepository: PeopleRepository,
     private readonly stripeSync: StripeSync,
     private readonly posthogSync: PosthogSync,
+    private readonly health: ConnectionHealthService,
   ) {}
 
   /**
@@ -287,8 +289,10 @@ export class PeopleSyncService {
         userId,
         projectId,
       )
+      await this.health.markOk(connection.id)
       return { connectionId: connection.id, source, processed }
     } catch (err) {
+      await this.health.markFailure(connection.id, err)
       const error = err instanceof Error ? err.message : String(err)
       this.logger.warn(
         `syncProject: connection ${connection.id} (${connection.type}) failed — ${error}`,

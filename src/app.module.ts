@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common'
+import { APP_INTERCEPTOR } from '@nestjs/core'
 import { ScheduleModule } from '@nestjs/schedule'
 import { SupabaseModule } from './supabase/supabase.module'
 import { ProjectsModule } from './projects/projects.module'
@@ -24,6 +25,8 @@ import { SuggestionsModule } from './suggestions/suggestions.module'
 import { PeopleModule } from './people/people.module'
 import { BillingModule } from './billing/billing.module'
 import { FoundersJoinedModule } from './founders-joined/founders-joined.module'
+import { ConnectionsRepositoriesModule } from './connections/connections-repositories.module'
+import { ConnectionHealthInterceptor } from './connections/connection-health.interceptor'
 
 @Module({
   imports: [
@@ -51,6 +54,9 @@ import { FoundersJoinedModule } from './founders-joined/founders-joined.module'
     PeopleModule,
     BillingModule,
     FoundersJoinedModule,
+    ConnectionsRepositoriesModule,
   ],
+  // Records integration failures on the connection's health — see the interceptor.
+  providers: [{ provide: APP_INTERCEPTOR, useClass: ConnectionHealthInterceptor }],
 })
 export class AppModule {}

@@ -1,6 +1,7 @@
 import type { Logger } from '@nestjs/common'
 import type { ConnectionsRepository } from '../../connections/connections.repository'
 import type { StripeRepository } from '../stripe.repository'
+import type { ConnectionHealthService } from '../../connections/connection-health.service'
 import { createStripeApiClientForAccount } from './account-getter.helper'
 import { bumpLastSyncedAt } from './persist.helper'
 import {
@@ -13,6 +14,8 @@ import {
 export interface StripeSyncRepos {
   stripe: StripeRepository
   connections: ConnectionsRepository
+  /** When set, the sync's outcome is recorded on every connection of the account. */
+  health?: ConnectionHealthService
 }
 
 /**
@@ -72,6 +75,24 @@ export async function ensureSyncedThrough(
   sinceUnix: number,
   untilUnix: number,
   opts: SyncOpts = {},
+  logger?: Logger,
+): Promise<SyncResult> {
+  try {
+    const result = await runSync(repos, stripeAccountId, sinceUnix, untilUnix, opts, logger)
+    await repos.health?.markStripeAccount(stripeAccountId)
+    return result
+  } catch (err) {
+    await repos.health?.markStripeAccount(stripeAccountId, err)
+    throw err
+  }
+}
+
+async function runSync(
+  repos: StripeSyncRepos,
+  stripeAccountId: string,
+  sinceUnix: number,
+  untilUnix: number,
+  opts: SyncOpts,
   logger?: Logger,
 ): Promise<SyncResult> {
   const tag = opts.triggeredBy ?? 'sync'

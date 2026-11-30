@@ -81,6 +81,7 @@ export class GoogleAnalyticsViewsService {
       await this.viewsService.upsertValue(connectionId, viewType, value, from)
     }
 
+    await this.oauthService.markHealthy(connectionId)
     this.logger.log(`fetchLiveValue → ${value}`)
     return { value }
   }
@@ -145,6 +146,7 @@ export class GoogleAnalyticsViewsService {
       ? bucketHourlyByGAKey(rows, from, tz)
       : bucketDailyByGAKey(rows, from, to)
 
+    await this.oauthService.markHealthy(connectionId)
     return { points }
   }
 }

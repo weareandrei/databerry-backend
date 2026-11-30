@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common'
 import { ConnectionsRepository } from '../../connections/connections.repository'
+import { ConnectionHealthService } from '../../connections/connection-health.service'
 import { ConnectionMissingException } from '../../common/integration-errors'
 import { buildViewFetchContext } from '../../common/view-fetch-context'
 import {
@@ -66,7 +67,36 @@ export class PosthogViewsService {
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly viewsRepository: ViewsRepository,
     private readonly posthogCredentialsService: PosthogCredentialsService,
+    private readonly health: ConnectionHealthService,
   ) {}
+
+  /**
+   * Run a PostHog query for `connectionId`, recording the outcome on the
+   * connection's health. On failure returns `fallback` — these endpoints
+   * have always answered "empty" rather than erroring when PostHog fails,
+   * and the frontend relies on that; the failure is now at least visible
+   * on the connection (status / lastError).
+   */
+  private async orFallback<T>(connectionId: string, fallback: T, work: () => Promise<T>): Promise<T> {
+    try {
+      const result = await work()
+      await this.health.markOk(connectionId)
+      return result
+    } catch (err) {
+      this.logger.warn(`PostHog query failed (connection=${connectionId}): ${String(err)}`)
+      await this.health.markFailure(connectionId, err)
+      return fallback
+    }
+  }
+
+  /** Record a failed query on health, then return the error to throw. */
+  private async failed(connectionId: string, err: unknown): Promise<InternalServerErrorException> {
+    this.logger.error(`PostHog query API error: ${String(err)}`)
+    await this.health.markFailure(connectionId, err)
+    // Surfaces as 500 to the frontend; the user-facing message is
+    // generic ("Couldn't load this view.") via `viewErrorMessage`.
+    return new InternalServerErrorException(`PostHog query API error`)
+  }
 
   /**
    * Shared preamble: ownership check + view config + PostHog credentials.
@@ -141,7 +171,7 @@ export class PosthogViewsService {
     userId: string,
   ): Promise<string[]> {
     const client = await this.loadCredsForConnection(connectionId, userId)
-    return listPosthogEventNames(client, this.logger)
+    return this.orFallback(connectionId, [] as string[], () => listPosthogEventNames(client, this.logger))
   }
 
   /**
@@ -176,14 +206,8 @@ export class PosthogViewsService {
   ): Promise<{ total: number; buckets: { date: string; count: number }[] }> {
     const client = await this.loadCredsForConnection(connectionId, userId)
     const { from, to, tz: tzLit } = buildViewFetchContext(dateFrom, dateTo, tz)
-    const rows = await fetchPosthogEventCountByBucket(
-      client,
-      eventName,
-      from,
-      to,
-      'daily',
-      this.logger,
-      tzLit,
+    const rows = await this.orFallback(connectionId, [], () =>
+      fetchPosthogEventCountByBucket(client, eventName, from, to, 'daily', this.logger, tzLit),
     )
     const buckets = rows.map(r => ({ date: r.bucketKey, count: r.value }))
     const total = buckets.reduce((sum, b) => sum + b.count, 0)
@@ -234,14 +258,8 @@ export class PosthogViewsService {
     const granularity: 'hourly' | 'daily' =
       mode === 'daily' || (!mode && from === to) ? 'hourly' : 'daily'
 
-    const rows = await fetchPosthogEventCountByBucket(
-      client,
-      eventName,
-      from,
-      to,
-      granularity,
-      this.logger,
-      tzLit,
+    const rows = await this.orFallback(connectionId, [], () =>
+      fetchPosthogEventCountByBucket(client, eventName, from, to, granularity, this.logger, tzLit),
     )
 
     // DENSE-FILL the grid. `fetchPosthogEventCountByBucket` does a
@@ -313,12 +331,10 @@ export class PosthogViewsService {
         await this.viewsRepository.upsertSingleDayValue(viewId, value, from)
       }
 
+      await this.health.markOk(connectionId)
       return { value }
     } catch (err) {
-      this.logger.error(`PostHog query API error: ${String(err)}`)
-      // Surfaces as 500 to the frontend; the user-facing message is
-      // generic ("Couldn't load this view.") via `viewErrorMessage`.
-      throw new InternalServerErrorException(`PostHog query API error`)
+      throw await this.failed(connectionId, err)
     }
   }
 
@@ -391,9 +407,9 @@ export class PosthogViewsService {
         eventName,
         ...dateRangeValues(from, to),
       })) as { results?: [string | number, number][] }
+      await this.health.markOk(connectionId)
     } catch (err) {
-      this.logger.error(`PostHog query API error: ${String(err)}`)
-      throw new InternalServerErrorException(`PostHog query API error`)
+      throw await this.failed(connectionId, err)
     }
 
     // Daily mode returns "YYYY-MM-DD" date strings; hourly mode returns
@@ -497,7 +513,9 @@ export class PosthogViewsService {
     )
 
     const { client } = await this.loadViewAndCreds(connectionId, viewId, userId)
-    const users = await fetchPosthogUsersList(client, from, to, 500, this.logger, tzLit)
+    const users = await this.orFallback(connectionId, [] as PosthogUserRow[], () =>
+      fetchPosthogUsersList(client, from, to, 500, this.logger, tzLit),
+    )
     return { users }
   }
 }
