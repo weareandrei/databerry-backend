@@ -5,9 +5,10 @@ import { ConnectionsRepositoriesModule } from '../connections/connections-reposi
 import { StripeRepositoriesModule } from '../stripe/stripe-repositories.module'
 import { SchedulerService } from './scheduler.service'
 import { UserTimezoneService } from '../common/user-timezone.service'
+import { CronLockService } from '../common/cron-lock.service'
 
 @Module({
   imports: [PosthogConnectionModule, ConnectionsRepositoriesModule, StripeRepositoriesModule],
-  providers: [ViewsRepository, SchedulerService, UserTimezoneService],
+  providers: [ViewsRepository, SchedulerService, UserTimezoneService, CronLockService],
 })
 export class SchedulerModule {}

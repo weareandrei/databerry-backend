@@ -1,7 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common'
 import {
   ConnectionsRepository,
-  type StripeCredentialTable,
+  stripeCredentialTableForType,
 } from '../../connections/connections.repository'
 import { StripeRepository } from '../stripe.repository'
 import { StripeBackfillService } from '../sync/backfill.service'
@@ -123,7 +123,7 @@ export class StripeProductsService {
       }
     }
 
-    const credentialTable = this.credentialTableForType(conn.type as string)
+    const credentialTable = stripeCredentialTableForType(conn.type as string)
     if (!credentialTable) {
       throw new NotFoundException('Connection is not a Stripe connection')
     }
@@ -171,17 +171,11 @@ export class StripeProductsService {
     }
   }
 
-  private credentialTableForType(connectionType: string): StripeCredentialTable | null {
-    if (connectionType === 'stripe_manual') return 'connections_stripe_manual'
-    if (connectionType === 'stripe') return 'connections_stripe'
-    return null
-  }
-
   private async getCredentialForConnection(
     connectionId: string,
     connectionType: string,
   ): Promise<{ stripeAccountId: string | null; trackedProductIds: string[] } | null> {
-    const table = this.credentialTableForType(connectionType)
+    const table = stripeCredentialTableForType(connectionType)
     if (!table) return null
 
     const { data } = await this.connectionsRepository.findCredentialContext(

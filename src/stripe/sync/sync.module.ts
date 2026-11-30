@@ -5,6 +5,7 @@ import { StripeBackfillService } from './backfill.service'
 import { StripeLiveSyncService } from './live-sync.service'
 import { StripeReconcileService } from './reconcile.service'
 import { StripeSyncController } from './sync.controller'
+import { CronLockService } from '../../common/cron-lock.service'
 
 /**
  * Stripe data-sync layer:
@@ -25,6 +26,7 @@ import { StripeSyncController } from './sync.controller'
     StripeBackfillService,
     StripeReconcileService,
     StripeLiveSyncService,
+    CronLockService,
   ],
   exports: [
     StripeBackfillService,

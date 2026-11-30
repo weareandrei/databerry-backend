@@ -1,6 +1,6 @@
-import type {
-  ConnectionsRepository,
-  StripeCredentialTable,
+import {
+  stripeCredentialTableForType,
+  type ConnectionsRepository,
 } from '../../connections/connections.repository'
 import { Logger } from '@nestjs/common'
 import { fetchAllPages } from '../../common/paginate'
@@ -48,12 +48,6 @@ export interface ChargeSet {
   currency: string | null
 }
 
-function credentialTableForType(type: string): StripeCredentialTable | null {
-  if (type === 'stripe_manual') return 'connections_stripe_manual'
-  if (type === 'stripe') return 'connections_stripe'
-  return null
-}
-
 /**
  * Resolve the stripe_account_id behind a connection (manual or OAuth).
  * Returns null if the connection isn't a Stripe one or the column hasn't
@@ -67,7 +61,7 @@ export async function getStripeAccountIdForConnection(
 
   if (!conn) return null
   const type = conn.type as string
-  const table = credentialTableForType(type)
+  const table = stripeCredentialTableForType(type)
   if (!table) return null
 
   const { data } = await connectionsRepo.findStripeAccountId(connectionId, table)
@@ -91,7 +85,7 @@ export async function getConnectionProductFilter(
   const { data: conn } = await connectionsRepo.findTypeByConnectionId(connectionId)
 
   if (!conn) return []
-  const table = credentialTableForType(conn.type as string)
+  const table = stripeCredentialTableForType(conn.type as string)
   if (!table) return []
 
   const { data, error } = await connectionsRepo.findTrackedProductIds(

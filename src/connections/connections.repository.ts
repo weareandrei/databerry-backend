@@ -3,6 +3,17 @@ import { SupabaseService } from '../supabase/supabase.service'
 
 export type StripeCredentialTable = 'connections_stripe' | 'connections_stripe_manual'
 
+/**
+ * Credential table behind a Stripe connection type: OAuth (`stripe`) →
+ * `connections_stripe`, API key (`stripe_manual`) → `connections_stripe_manual`.
+ * Null for any non-Stripe type.
+ */
+export function stripeCredentialTableForType(type: string): StripeCredentialTable | null {
+  if (type === 'stripe_manual') return 'connections_stripe_manual'
+  if (type === 'stripe') return 'connections_stripe'
+  return null
+}
+
 const CONNECTION_SELECT_WITH_JOINS =
   '*, connections_webhook(webhook_id), connections_google_analytics(property_id, property_name), connections_vercel(project_name), connections_mcp(server_url, auth_type)'
 

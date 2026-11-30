@@ -1,5 +1,6 @@
 import { Injectable, Logger, UnauthorizedException } from '@nestjs/common'
 import { createHash } from 'crypto'
+import { isMissingFunctionError, warnOnce } from '../common/schema-compat'
 import { todayInTz } from '../common/tz'
 import { UserTimezoneService } from '../common/user-timezone.service'
 import { ViewsRepository } from '../views/views.repository'
@@ -76,7 +77,32 @@ export class CustomWebhookService {
     }
   }
 
+  /**
+   * +1 on today's counter. Atomic via the `increment_view_value` RPC
+   * (scripts/2026-12-increment-view-value.sql) so concurrent hits can't
+   * lose increments; falls back to the old read-modify-write (racy under
+   * concurrency) until that script is applied.
+   */
   private async incrementDailyCounter(viewId: string, today: string): Promise<void> {
+    const { data, error } = await this.viewsRepository.incrementValue(viewId, today, 1)
+    if (!error) {
+      this.logger.log(`  ✓ daily counter incremented → ${String(data)}`)
+      return
+    }
+    if (!isMissingFunctionError(error)) {
+      this.logger.error(`  ✗ Failed to increment daily counter\n  ${error.message}`)
+      return
+    }
+    warnOnce(
+      this.logger,
+      'increment_view_value',
+      'increment_view_value RPC is missing — webhook counters use a racy read-modify-write. ' +
+        'Apply scripts/2026-12-increment-view-value.sql.',
+    )
+    await this.incrementDailyCounterLegacy(viewId, today)
+  }
+
+  private async incrementDailyCounterLegacy(viewId: string, today: string): Promise<void> {
     const { error: insertError } = await this.viewsRepository.insertValue({
       view_id: viewId,
       value: '1',

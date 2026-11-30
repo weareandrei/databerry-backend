@@ -250,6 +250,13 @@ export class ViewsRepository {
     return { data: null, error }
   }
 
+  /** Atomic `value += by` for (view, date); needs scripts/2026-12-increment-view-value.sql. */
+  async incrementValue(viewId: string, date: string, by: number) {
+    return this.supabaseService
+      .getClient()
+      .rpc('increment_view_value', { p_view_id: viewId, p_date: date, p_by: by })
+  }
+
   async findValueByViewAndDate(viewId: string, createdAt: string) {
     return this.supabaseService
       .getClient()

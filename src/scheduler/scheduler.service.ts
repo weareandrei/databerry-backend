@@ -10,6 +10,7 @@ import { dateRangeValues, tzDateRangeCondition } from '../posthog/views/live/hog
 import { fetchAccountCharges, getConnectionProductFilter, getStripeAccountIdForConnection } from '../stripe/views/storage-queries'
 import { addDaysToDateStr, todayInTz } from '../common/tz'
 import { UserTimezoneService } from '../common/user-timezone.service'
+import { CronLockService } from '../common/cron-lock.service'
 
 interface PendingRow {
   id: string
@@ -37,10 +38,19 @@ export class SchedulerService {
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly stripeRepository: StripeRepository,
     private readonly userTimezone: UserTimezoneService,
+    private readonly cronLock: CronLockService,
   ) {}
 
+  /**
+   * Every 30 min. Skipped while the previous sweep is still running (here,
+   * or on another instance once the cron-lock script is applied).
+   */
   @Cron('0 */30 * * * *')
   async syncPendingViews(): Promise<void> {
+    await this.cronLock.runExclusive('sync-pending-views', 25 * 60, () => this.sweep())
+  }
+
+  private async sweep(): Promise<void> {
     // `views_values.created_at` dates are stamped in each view owner's
     // timezone (user_settings.timezone, else UTC), and a cron has no single
     // "today". The user's today/yesterday always falls within UTC

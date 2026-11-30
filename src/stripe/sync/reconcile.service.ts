@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { Cron } from '@nestjs/schedule'
 import { ConnectionsRepository } from '../../connections/connections.repository'
+import { CronLockService } from '../../common/cron-lock.service'
 import { StripeRepository } from '../stripe.repository'
 import { ensureSyncedThrough, type StripeSyncRepos } from './ensure-synced.helper'
 
@@ -13,6 +14,7 @@ export class StripeReconcileService {
   constructor(
     private readonly stripeRepository: StripeRepository,
     private readonly connectionsRepository: ConnectionsRepository,
+    private readonly cronLock: CronLockService,
   ) {}
 
   private syncRepos(): StripeSyncRepos {
@@ -22,9 +24,17 @@ export class StripeReconcileService {
     }
   }
 
-  /** Cron: 02:00 UTC daily — well past the 30-min view-sync sweep. */
+  /**
+   * Cron: 02:00 UTC daily — well past the 30-min view-sync sweep. Skipped
+   * if the previous sweep is still running (here, or on another instance
+   * once the cron-lock script is applied).
+   */
   @Cron('0 0 2 * * *')
   async reconcileAllAccounts(): Promise<void> {
+    await this.cronLock.runExclusive('stripe-reconcile', 6 * 3600, () => this.sweep())
+  }
+
+  private async sweep(): Promise<void> {
     const { data: accounts, error } =
       await this.stripeRepository.listCompleteAccountIds()
 

@@ -41,7 +41,9 @@ export class WebhooksController {
     this.logger.log(
       `PostHog webhook  connectionId=${connectionId}  viewId=${viewId}`,
     )
-    this.logger.debug(`PostHog webhook payload: ${JSON.stringify(payload)}`)
+    // The payload is NOT logged: it's an end-user's event (person
+    // properties, emails, URLs). Log only the event name.
+    this.logger.debug(`PostHog webhook event=${String(payload?.event ?? '(none)')}`)
 
     // Fire-and-forget — PostHog expects a fast 200 back
     this.posthogWebhookService

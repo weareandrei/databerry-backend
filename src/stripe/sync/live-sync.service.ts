@@ -1,7 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common'
 import {
   ConnectionsRepository,
-  type StripeCredentialTable,
+  stripeCredentialTableForType,
 } from '../../connections/connections.repository'
 import { StripeRepository } from '../stripe.repository'
 import { ensureSyncedThrough, type StripeSyncRepos, type SyncResult } from './ensure-synced.helper'
@@ -63,7 +63,15 @@ export interface ReloadResult {
 export class StripeLiveSyncService {
   private readonly logger = new Logger(StripeLiveSyncService.name)
 
-  private inflight = new Map<string, Promise<SyncToNowResult>>()
+  /**
+   * The REAL Stripe sync running for an account (live or reload), held for
+   * its whole duration — not the 2 s timeout wrapper the live path returns
+   * to its caller. Holding the wrapper let a second sync start while the
+   * first one was still writing, as soon as the wrapper timed out.
+   */
+  private inflight = new Map<string, Promise<unknown>>()
+  /** Running `reloadRecent` per account, so concurrent reloads share one run. */
+  private reloads = new Map<string, Promise<ReloadResult>>()
 
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
@@ -110,17 +118,23 @@ export class StripeLiveSyncService {
 
     const existing = this.inflight.get(stripeAccountId)
     if (existing) {
-      try {
-        await existing
-      } catch {
-        // Swallow — the originating caller will see the error.
-      }
+      // Give the running sync up to the live budget to land, then let the
+      // caller serve DB data. Errors belong to the originating caller.
+      await Promise.race([existing.catch(() => undefined), delay(LIVE_TIMEOUT_MS)])
       return { skipped: 'inflight' }
     }
 
-    const work = this.runWithTimeout(stripeAccountId, lastSyncedMs)
+    return this.runWithTimeout(stripeAccountId, lastSyncedMs)
+  }
+
+  /** Register `work` as the account's in-flight sync until it settles. */
+  private track<T>(stripeAccountId: string, work: Promise<T>): Promise<T> {
     this.inflight.set(stripeAccountId, work)
-    work.finally(() => this.inflight.delete(stripeAccountId)).catch(() => {})
+    work
+      .finally(() => {
+        if (this.inflight.get(stripeAccountId) === work) this.inflight.delete(stripeAccountId)
+      })
+      .catch(() => {})
     return work
   }
 
@@ -136,13 +150,16 @@ export class StripeLiveSyncService {
       lookbackFloor,
     )
 
-    const syncPromise = ensureSyncedThrough(
-      this.syncRepos(),
+    const syncPromise = this.track(
       stripeAccountId,
-      since,
-      now,
-      { triggeredBy: 'live' },
-      this.logger,
+      ensureSyncedThrough(
+        this.syncRepos(),
+        stripeAccountId,
+        since,
+        now,
+        { triggeredBy: 'live' },
+        this.logger,
+      ),
     )
 
     let timeoutId: ReturnType<typeof setTimeout> | undefined
@@ -191,6 +208,29 @@ export class StripeLiveSyncService {
       userId,
     )
 
+    // One reload per account at a time: a concurrent request (double click,
+    // two tabs) gets the running reload's result instead of starting a
+    // second full pull over the same window.
+    const pending = this.reloads.get(stripeAccountId)
+    if (pending) {
+      this.logger.log(`  ↺ reloadRecent already running for ${stripeAccountId} — joining it`)
+      return pending
+    }
+    const work = this.runReload(stripeAccountId, connectionId, days)
+    this.reloads.set(stripeAccountId, work)
+    work.finally(() => this.reloads.delete(stripeAccountId)).catch(() => {})
+    return work
+  }
+
+  private async runReload(
+    stripeAccountId: string,
+    connectionId: string,
+    days: number,
+  ): Promise<ReloadResult> {
+    // Don't overlap a live sync that's still writing the same account.
+    const live = this.inflight.get(stripeAccountId)
+    if (live) await live.catch(() => undefined)
+
     const now = Math.floor(Date.now() / 1000)
     const since = now - days * 86_400
 
@@ -198,18 +238,21 @@ export class StripeLiveSyncService {
       `\n  ► reloadRecent  account=${stripeAccountId}  days=${days}  conn=${connectionId}`,
     )
 
-    const result = await ensureSyncedThrough(
-      this.syncRepos(),
+    const result = await this.track(
       stripeAccountId,
-      since,
-      now,
-      {
-        includeProducts: true,
-        includeCustomers: true,
-        includeSubscriptions: true,
-        triggeredBy: 'reload',
-      },
-      this.logger,
+      ensureSyncedThrough(
+        this.syncRepos(),
+        stripeAccountId,
+        since,
+        now,
+        {
+          includeProducts: true,
+          includeCustomers: true,
+          includeSubscriptions: true,
+          triggeredBy: 'reload',
+        },
+        this.logger,
+      ),
     )
 
     const sinceISO = new Date(since * 1000).toISOString()
@@ -256,7 +299,7 @@ export class StripeLiveSyncService {
     }
     const type = conn.type as string
 
-    const credTable = this.credentialTableForType(type)
+    const credTable = stripeCredentialTableForType(type)
     if (!credTable) {
       throw new NotFoundException(
         `Connection ${connectionId} is type=${type}, not a Stripe connection`,
@@ -274,10 +317,8 @@ export class StripeLiveSyncService {
 
     return { stripeAccountId: cred.stripe_account_id as string }
   }
+}
 
-  private credentialTableForType(type: string): StripeCredentialTable | null {
-    if (type === 'stripe_manual') return 'connections_stripe_manual'
-    if (type === 'stripe') return 'connections_stripe'
-    return null
-  }
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms).unref())
 }

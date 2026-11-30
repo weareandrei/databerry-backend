@@ -6,8 +6,15 @@ import { Logger } from '@nestjs/common'
 async function bootstrap() {
   const logger = new Logger('Bootstrap')
 
+  // Production skips debug / verbose: those lines carry request detail
+  // (HogQL, payload shapes) that's useful locally and noise or worse in
+  // production logs.
+  const isProduction = process.env.NODE_ENV === 'production'
   const app = await NestFactory.create(AppModule, {
     rawBody: true,
+    logger: isProduction
+      ? ['fatal', 'error', 'warn', 'log']
+      : ['fatal', 'error', 'warn', 'log', 'debug', 'verbose'],
   })
   app.enableShutdownHooks()
 
