@@ -8,7 +8,13 @@ import {
   IntegrationReauthRequiredException,
   IntegrationUpstreamException,
 } from '../../common/integration-errors'
-import { getPrimaryFrontendUrl } from '../../common/frontend-url'
+import {
+  buildOAuthRedirect,
+  contextFromStateRow,
+  EMPTY_OAUTH_CONTEXT,
+  OAuthContextService,
+  type OAuthContext,
+} from '../../connections/oauth-context'
 import {
   decryptForUser,
   encryptForUser,
@@ -37,17 +43,29 @@ export class GoogleAnalyticsOAuthService {
 
   readonly clientId = process.env.GA_CLIENT_ID!
   readonly clientSecret = process.env.GA_CLIENT_SECRET!
-  readonly frontendUrl = getPrimaryFrontendUrl()
 
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly health: ConnectionHealthService,
     private readonly gaRepository: GoogleAnalyticsRepository,
+    private readonly oauthContext: OAuthContextService,
   ) {}
 
-  async getOAuthUrl(userId: string, redirectUri: string): Promise<string> {
+  async getOAuthUrl(
+    userId: string,
+    redirectUri: string,
+    ctx: OAuthContext = EMPTY_OAUTH_CONTEXT,
+  ): Promise<string> {
     const state = randomBytes(16).toString('hex')
-    await this.gaRepository.insertOAuthState({ state, user_id: userId })
+    const { error } = await this.oauthContext.insertState(
+      'google_analytics_oauth_state',
+      { state, user_id: userId },
+      ctx,
+    )
+    if (error) {
+      this.logger.error(`Failed to store GA OAuth state for user ${userId}: ${error.message}`)
+      throw new Error('Failed to store OAuth state: ' + error.message)
+    }
 
     const url = new URL(AUTH_URL)
     url.searchParams.set('client_id', this.clientId)
@@ -60,25 +78,38 @@ export class GoogleAnalyticsOAuthService {
     return url.toString()
   }
 
-  async handleOAuthCallback(code: string, state: string, redirectUri: string): Promise<string> {
-    // Tiny helper so each failure path stays a one-liner. Reason
-    // codes match `OAuthFailureReason` from
-    // `stripe/connection/oauth.ts`. Note we keep the existing
-    // `no-properties` and `select-property` flows untouched — those
-    // are *successful* terminal states (not errors), they just need
-    // the user to do one more thing on our side. Only the error
-    // paths grow `&reason=…`.
-    const errorRedirect = (reason: string) =>
-      `${this.frontendUrl}/hub/connections?google_analytics=error&reason=${reason}`
+  /**
+   * Redirect for a callback that came back with `?error=` (user cancelled
+   * etc.): lands on the flow's `returnTo` when the state is known, and
+   * consumes the state row.
+   */
+  async errorRedirectForState(state: string | undefined, reason: string): Promise<string> {
+    let ctx = EMPTY_OAUTH_CONTEXT
+    if (state) {
+      const { data } = await this.gaRepository.findOAuthStateByState(state)
+      ctx = contextFromStateRow(data)
+      if (data) await this.gaRepository.deleteOAuthStateByState(state)
+    }
+    return buildOAuthRedirect(ctx.returnTo, { google_analytics: 'error', reason })
+  }
 
+  async handleOAuthCallback(code: string, state: string, redirectUri: string): Promise<string> {
     const { data: stateRow } = await this.gaRepository.findOAuthStateByState(state)
 
     if (!stateRow) {
       this.logger.warn(`GA OAuth state not found (state=${state})`)
-      return errorRedirect('state_invalid')
+      return buildOAuthRedirect(null, { google_analytics: 'error', reason: 'state_invalid' })
     }
 
     const userId = stateRow.user_id as string
+    const ctx = contextFromStateRow(stateRow)
+    // Reason codes match `OAuthFailureReason` from
+    // `stripe/connection/oauth.ts`. `no-properties` and `select-property`
+    // are *successful* terminal states (not errors) — the user just has
+    // one more thing to do on our side.
+    const redirect = (params: Record<string, string | null>) =>
+      buildOAuthRedirect(ctx.returnTo, params)
+    const errorRedirect = (reason: string) => redirect({ google_analytics: 'error', reason })
 
     try {
       const oauthClient = new GoogleOAuthClient(this.clientId, this.clientSecret)
@@ -113,63 +144,110 @@ export class GoogleAnalyticsOAuthService {
         return errorRedirect('account_resolve')
       }
 
-      const { data: conn, error: connErr } = await this.connectionsRepository.insert({
-        name: 'Google Analytics',
-        type: 'google_analytics',
-        user_id: userId,
-      })
-
-      if (connErr) {
-        this.logger.error(
-          fmtFailure('GA create connection row', connErr, { userId }),
-        )
-        return errorRedirect('credentials_save')
-      }
-
-      const firstProperty = properties.length === 1 ? properties[0] : null
-
       // Encrypt OAuth tokens with the per-user envelope before write.
       // See `common/crypto/encryption.ts` for the algorithm rationale.
       // We have `userId` in scope from the OAuth state row, which is
       // exactly what the per-user key derivation needs.
-      const { error: credErr } = await this.gaRepository.insert({
-        connection_id: conn.id,
+      const credentials = {
         access_token: encryptForUser(tokens.access_token, userId),
         refresh_token: encryptForUser(tokens.refresh_token, userId),
         token_expiry: tokenExpiry,
-        property_id: firstProperty?.id ?? null,
-        property_name: firstProperty?.displayName ?? null,
-      })
+      }
 
-      if (credErr) {
-        this.logger.error(
-          fmtFailure('GA insert credentials', credErr, {
-            userId,
-            connectionId: conn.id,
-          }),
+      const reconnectId = await this.oauthContext.reconnectTarget(ctx, userId, 'google_analytics')
+      let connectionId: string
+      let selected: GAProperty | null
+
+      if (reconnectId) {
+        // Reconnect in place: new tokens on the SAME connection, so every
+        // view / setting pointing at it keeps working. Keep the selected
+        // property if this Google account can still see it; otherwise
+        // auto-pick a sole property or ask the user to choose again.
+        const { data: current } = await this.gaRepository.findPropertyId(reconnectId)
+        selected =
+          properties.find(p => p.id === current?.property_id) ??
+          (properties.length === 1 ? properties[0] : null)
+        const { error } = await this.oauthContext.replaceCredentials(
+          'connections_google_analytics',
+          reconnectId,
+          {
+            ...credentials,
+            property_id: selected?.id ?? null,
+            property_name: selected?.displayName ?? null,
+          },
         )
-        // Roll back the parent row so we don't leave an orphan.
-        await this.connectionsRepository.deleteById(conn.id)
-        return errorRedirect('credentials_save')
+        if (error) {
+          this.logger.error(
+            fmtFailure('GA replace credentials', error, { userId, connectionId: reconnectId }),
+          )
+          return errorRedirect('credentials_save')
+        }
+        connectionId = reconnectId
+      } else {
+        const { data: conn, error: connErr } = await this.connectionsRepository.insert({
+          name: 'Google Analytics',
+          type: 'google_analytics',
+          user_id: userId,
+          // The project the flow was started from (null → Common).
+          project_id: ctx.projectId,
+        })
+
+        if (connErr) {
+          this.logger.error(fmtFailure('GA create connection row', connErr, { userId }))
+          return errorRedirect('credentials_save')
+        }
+
+        selected = properties.length === 1 ? properties[0] : null
+        const { error: credErr } = await this.gaRepository.insert({
+          connection_id: conn.id,
+          ...credentials,
+          property_id: selected?.id ?? null,
+          property_name: selected?.displayName ?? null,
+        })
+
+        if (credErr) {
+          this.logger.error(
+            fmtFailure('GA insert credentials', credErr, {
+              userId,
+              connectionId: conn.id,
+            }),
+          )
+          // Roll back the parent row so we don't leave an orphan.
+          await this.connectionsRepository.deleteById(conn.id)
+          return errorRedirect('credentials_save')
+        }
+        connectionId = conn.id as string
+      }
+
+      this.health.forget(connectionId)
+      if (selected) {
+        await this.health.markOk(connectionId)
+      } else {
+        await this.health.markError(
+          connectionId,
+          'needs_setup',
+          properties.length === 0
+            ? 'This Google account has no GA4 properties.'
+            : 'Select which GA4 property to use.',
+        )
       }
 
       this.logger.log(
-        fmtOp('GA connected', {
+        fmtOp(reconnectId ? 'GA reconnected' : 'GA connected', {
           userId,
-          connectionId: conn.id,
-          propertyId: firstProperty?.id ?? 'none-yet',
+          connectionId,
+          propertyId: selected?.id ?? 'none-yet',
         }),
       )
 
-      if (!firstProperty && properties.length === 0) {
-        return `${this.frontendUrl}/hub/connections?google_analytics=no-properties`
+      const reconnected = reconnectId ? '1' : null
+      if (properties.length === 0) {
+        return redirect({ google_analytics: 'no-properties', connectionId, reconnected })
       }
-
-      if (properties.length > 1) {
-        return `${this.frontendUrl}/hub/connections?google_analytics=select-property&connectionId=${conn.id}`
+      if (!selected) {
+        return redirect({ google_analytics: 'select-property', connectionId, reconnected })
       }
-
-      return `${this.frontendUrl}/hub/connections?google_analytics=connected`
+      return redirect({ google_analytics: 'connected', connectionId, reconnected })
     } finally {
       await this.gaRepository.deleteOAuthStateByState(state)
     }

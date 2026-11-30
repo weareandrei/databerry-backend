@@ -7,7 +7,13 @@ import {
   IntegrationReauthRequiredException,
   IntegrationUpstreamException,
 } from '../../common/integration-errors'
-import { getPrimaryFrontendUrl } from '../../common/frontend-url'
+import {
+  buildOAuthRedirect,
+  contextFromStateRow,
+  EMPTY_OAUTH_CONTEXT,
+  OAuthContextService,
+  type OAuthContext,
+} from '../../connections/oauth-context'
 import {
   decryptForUser,
   encryptForUser,
@@ -25,25 +31,25 @@ export class CalendlyOAuthService {
   readonly clientId = process.env.CALENDLY_CLIENT_ID!
   readonly clientSecret = process.env.CALENDLY_CLIENT_SECRET!
   readonly redirectUri = `${process.env.WEBHOOK_BASE_URL ?? 'http://localhost:3001'}/calendly/oauth/callback`
-  readonly frontendUrl = getPrimaryFrontendUrl()
   readonly authBase = 'https://auth.calendly.com'
 
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly health: ConnectionHealthService,
     private readonly calendlyRepository: CalendlyRepository,
+    private readonly oauthContext: OAuthContextService,
   ) {}
 
-  async getOAuthUrl(userId: string): Promise<string> {
+  async getOAuthUrl(userId: string, ctx: OAuthContext = EMPTY_OAUTH_CONTEXT): Promise<string> {
     const codeVerifier = randomBytes(32).toString('base64url')
     const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url')
     const state = randomBytes(16).toString('hex')
 
-    const { error } = await this.calendlyRepository.insertOAuthState({
-      state,
-      user_id: userId,
-      code_verifier: codeVerifier,
-    })
+    const { error } = await this.oauthContext.insertState(
+      'calendly_oauth_state',
+      { state, user_id: userId, code_verifier: codeVerifier },
+      ctx,
+    )
 
     if (error) {
       this.logger.error(
@@ -63,23 +69,32 @@ export class CalendlyOAuthService {
     return url.toString()
   }
 
-  async handleOAuthCallback(code: string, state: string): Promise<string> {
-    // Tiny helper so each failure path stays a one-liner, and the
-    // wire shape (`?calendly=error&reason=<code>`) is impossible to
-    // get wrong by hand. Reason codes match
-    // `OAuthFailureReason` from `stripe/connection/oauth.ts`.
-    const errorRedirect = (reason: string) =>
-      `${this.frontendUrl}/hub/connections?calendly=error&reason=${reason}`
+  /** Redirect for a callback with `?error=`; honours the flow's `returnTo`. */
+  async errorRedirectForState(state: string | undefined, reason: string): Promise<string> {
+    let ctx = EMPTY_OAUTH_CONTEXT
+    if (state) {
+      const { data } = await this.calendlyRepository.findOAuthStateByState(state)
+      ctx = contextFromStateRow(data)
+      if (data) await this.calendlyRepository.deleteOAuthStateByState(state)
+    }
+    return buildOAuthRedirect(ctx.returnTo, { calendly: 'error', reason })
+  }
 
+  async handleOAuthCallback(code: string, state: string): Promise<string> {
     const { data: stateRow } = await this.calendlyRepository.findOAuthStateByState(state)
 
     if (!stateRow) {
       this.logger.warn(`Calendly OAuth state not found (state=${state})`)
-      return errorRedirect('state_invalid')
+      return buildOAuthRedirect(null, { calendly: 'error', reason: 'state_invalid' })
     }
 
     const userId = stateRow.user_id as string
     const codeVerifier = stateRow.code_verifier as string
+    const ctx = contextFromStateRow(stateRow)
+    // Wire shape `?calendly=error&reason=<code>`; reason codes match
+    // `OAuthFailureReason` from `stripe/connection/oauth.ts`.
+    const errorRedirect = (reason: string) =>
+      buildOAuthRedirect(ctx.returnTo, { calendly: 'error', reason })
 
     try {
       const oauthClient = new CalendlyOAuthClient(this.clientId, this.clientSecret)
@@ -108,43 +123,73 @@ export class CalendlyOAuthService {
         return errorRedirect('account_resolve')
       }
 
-      const { data: conn, error: connErr } = await this.connectionsRepository.insert({
-        name: 'Calendly',
-        type: 'calendly',
-        user_id: userId,
-      })
-
-      if (connErr) {
-        this.logger.error(
-          `Calendly: failed to create connection row for user ${userId}: ${connErr.message}`,
-        )
-        return errorRedirect('credentials_save')
-      }
-
       // Encrypt OAuth tokens with the per-user envelope before write —
       // see `common/crypto/encryption.ts` for the algorithm rationale.
       // `userId` is in scope from the OAuth state row above.
-      const { error: credErr } = await this.calendlyRepository.insert({
-        connection_id: conn.id,
+      const credentials = {
         access_token: encryptForUser(tokens.access_token, userId),
         refresh_token: encryptForUser(tokens.refresh_token, userId),
         expires_at: expiresAt,
         user_uri: me.uri,
         organization_uri: me.current_organization,
-      })
-
-      if (credErr) {
-        this.logger.error(
-          `Calendly: failed to insert credentials for connection ${conn.id}: ${credErr.message}`,
-        )
-        // Roll back the parent row so we don't leave an orphan
-        // `connections` record with no creds.
-        await this.connectionsRepository.deleteById(conn.id)
-        return errorRedirect('credentials_save')
       }
 
-      this.logger.log(`Calendly connected for user ${userId}`)
-      return `${this.frontendUrl}/hub/connections?calendly=connected`
+      const reconnectId = await this.oauthContext.reconnectTarget(ctx, userId, 'calendly')
+      let connectionId: string
+      if (reconnectId) {
+        // Reconnect in place — same connection id, so its views keep working.
+        const { error } = await this.oauthContext.replaceCredentials(
+          'connections_calendly',
+          reconnectId,
+          credentials,
+        )
+        if (error) {
+          this.logger.error(
+            `Calendly: failed to replace credentials for connection ${reconnectId}: ${error.message}`,
+          )
+          return errorRedirect('credentials_save')
+        }
+        connectionId = reconnectId
+      } else {
+        const { data: conn, error: connErr } = await this.connectionsRepository.insert({
+          name: 'Calendly',
+          type: 'calendly',
+          user_id: userId,
+          project_id: ctx.projectId,
+        })
+
+        if (connErr) {
+          this.logger.error(
+            `Calendly: failed to create connection row for user ${userId}: ${connErr.message}`,
+          )
+          return errorRedirect('credentials_save')
+        }
+
+        const { error: credErr } = await this.calendlyRepository.insert({
+          connection_id: conn.id,
+          ...credentials,
+        })
+
+        if (credErr) {
+          this.logger.error(
+            `Calendly: failed to insert credentials for connection ${conn.id}: ${credErr.message}`,
+          )
+          // Roll back the parent row so we don't leave an orphan
+          // `connections` record with no creds.
+          await this.connectionsRepository.deleteById(conn.id)
+          return errorRedirect('credentials_save')
+        }
+        connectionId = conn.id as string
+      }
+
+      this.health.forget(connectionId)
+      await this.health.markOk(connectionId)
+      this.logger.log(`Calendly ${reconnectId ? 'reconnected' : 'connected'} for user ${userId}`)
+      return buildOAuthRedirect(ctx.returnTo, {
+        calendly: 'connected',
+        connectionId,
+        reconnected: reconnectId ? '1' : null,
+      })
     } finally {
       await this.calendlyRepository.deleteOAuthStateByState(state)
     }

@@ -13,7 +13,7 @@ import type { Request } from 'express'
 import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
 import { GoogleAnalyticsOAuthService } from './oauth'
 import { GoogleAnalyticsPropertiesService } from './properties'
-import { getPrimaryFrontendUrl } from '../../common/frontend-url'
+import { OAuthContextService } from '../../connections/oauth-context'
 import type { AuthenticatedRequest } from '../../common/types'
 
 /** Derive the backend's own public base URL from request headers. */
@@ -35,13 +35,30 @@ export class GoogleAnalyticsConnectionController {
   constructor(
     private readonly oauthService: GoogleAnalyticsOAuthService,
     private readonly propertiesService: GoogleAnalyticsPropertiesService,
+    private readonly oauthContext: OAuthContextService,
   ) {}
 
+  /**
+   * Optional query params (all validated — see OAuthContextService):
+   *   projectId              — create the connection in this project
+   *   reconnectConnectionId  — replace this GA connection's credentials
+   *   returnTo               — /hub… or /onboarding… path to land on after
+   */
   @UseGuards(SupabaseAuthGuard)
   @Get('oauth/start')
-  async oauthStart(@Req() req: AuthenticatedRequest & Request) {
+  async oauthStart(
+    @Req() req: AuthenticatedRequest & Request,
+    @Query('projectId') projectId?: string,
+    @Query('reconnectConnectionId') reconnectConnectionId?: string,
+    @Query('returnTo') returnTo?: string,
+  ) {
+    const ctx = await this.oauthContext.resolveStart(req.authUser.id, ['google_analytics'], {
+      projectId,
+      reconnectConnectionId,
+      returnTo,
+    })
     const redirectUri = `${backendBaseUrl(req)}/google-analytics/oauth/callback`
-    const url = await this.oauthService.getOAuthUrl(req.authUser.id, redirectUri)
+    const url = await this.oauthService.getOAuthUrl(req.authUser.id, redirectUri, ctx)
     return { url }
   }
 
@@ -58,12 +75,9 @@ export class GoogleAnalyticsConnectionController {
     // "Cancel" on the consent screen. Distinguish that from server-
     // side failures so the frontend can show the right message.
     if (oauthError) {
-      const frontendUrl = getPrimaryFrontendUrl()
       const reason = oauthError === 'access_denied' ? 'cancelled' : 'token_exchange'
       this.logger.warn(`GA OAuth callback received error=${oauthError}`)
-      return res.redirect(
-        `${frontendUrl}/hub/connections?google_analytics=error&reason=${reason}`,
-      )
+      return res.redirect(await this.oauthService.errorRedirectForState(state, reason))
     }
     const redirectUri = `${backendBaseUrl(req)}/google-analytics/oauth/callback`
     const redirectUrl = await this.oauthService.handleOAuthCallback(code, state, redirectUri)

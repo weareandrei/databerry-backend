@@ -1,22 +1,37 @@
 import { Controller, Get, Logger, Query, Req, Res, UseGuards } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
 import { SentryOAuthService } from './oauth'
-import { getPrimaryFrontendUrl } from '../../common/frontend-url'
+import { OAuthContextService } from '../../connections/oauth-context'
 import type { AuthenticatedRequest } from '../../common/types'
 
 @Controller('sentry')
 export class SentryConnectionController {
   private readonly logger = new Logger(SentryConnectionController.name)
 
-  constructor(private readonly sentryOAuthService: SentryOAuthService) {}
+  constructor(
+    private readonly sentryOAuthService: SentryOAuthService,
+    private readonly oauthContext: OAuthContextService,
+  ) {}
 
+  /**
+   * Optional query params (validated — see OAuthContextService):
+   * projectId, reconnectConnectionId (a Sentry connection), returnTo.
+   */
   @UseGuards(SupabaseAuthGuard)
   @Get('oauth/start')
   async oauthStart(
     @Query('name') name: string | undefined,
     @Req() req: AuthenticatedRequest,
+    @Query('projectId') projectId?: string,
+    @Query('reconnectConnectionId') reconnectConnectionId?: string,
+    @Query('returnTo') returnTo?: string,
   ) {
-    const url = await this.sentryOAuthService.getOAuthUrl(req.authUser.id, name)
+    const ctx = await this.oauthContext.resolveStart(req.authUser.id, ['sentry'], {
+      projectId,
+      reconnectConnectionId,
+      returnTo,
+    })
+    const url = await this.sentryOAuthService.getOAuthUrl(req.authUser.id, name, ctx)
     return { url }
   }
 
@@ -33,12 +48,9 @@ export class SentryConnectionController {
     @Res() res: any,
   ) {
     if (oauthError) {
-      const frontendUrl = getPrimaryFrontendUrl()
       const reason = oauthError === 'access_denied' ? 'cancelled' : 'token_exchange'
       this.logger.warn(`Sentry OAuth callback received error=${oauthError}`)
-      return res.redirect(
-        `${frontendUrl}/hub/connections?sentry=error&reason=${reason}`,
-      )
+      return res.redirect(await this.sentryOAuthService.errorRedirectForState(state, reason))
     }
     const redirectUrl = await this.sentryOAuthService.handleOAuthCallback(
       code,

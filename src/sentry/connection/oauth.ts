@@ -7,7 +7,13 @@ import {
   IntegrationReauthRequiredException,
   IntegrationUpstreamException,
 } from '../../common/integration-errors'
-import { getPrimaryFrontendUrl } from '../../common/frontend-url'
+import {
+  buildOAuthRedirect,
+  contextFromStateRow,
+  EMPTY_OAUTH_CONTEXT,
+  OAuthContextService,
+  type OAuthContext,
+} from '../../connections/oauth-context'
 import {
   decryptForUser,
   encryptForUser,
@@ -53,7 +59,6 @@ export class SentryOAuthService {
   readonly clientId = process.env.SENTRY_CLIENT_ID!
   readonly clientSecret = process.env.SENTRY_CLIENT_SECRET!
   readonly redirectUri = `${process.env.WEBHOOK_BASE_URL ?? 'http://localhost:3001'}/sentry/oauth/callback`
-  readonly frontendUrl = getPrimaryFrontendUrl()
   readonly authBase = 'https://sentry.io'
   // Sentry's integration slug — the lowercase-hyphenated identifier of
   // our Public Integration (e.g. `databerry`, not the long `client_id`
@@ -67,16 +72,21 @@ export class SentryOAuthService {
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly health: ConnectionHealthService,
     private readonly sentryRepository: SentryRepository,
+    private readonly oauthContext: OAuthContextService,
   ) {}
 
-  async getOAuthUrl(userId: string, name?: string): Promise<string> {
+  async getOAuthUrl(
+    userId: string,
+    name?: string,
+    ctx: OAuthContext = EMPTY_OAUTH_CONTEXT,
+  ): Promise<string> {
     const state = randomBytes(16).toString('hex')
 
-    const { error } = await this.sentryRepository.insertOAuthState({
-      state,
-      user_id: userId,
-      name: name ?? null,
-    })
+    const { error } = await this.oauthContext.insertState(
+      'sentry_oauth_state',
+      { state, user_id: userId, name: name ?? null },
+      ctx,
+    )
 
     if (error) {
       this.logger.error(
@@ -95,6 +105,17 @@ export class SentryOAuthService {
     return url.toString()
   }
 
+  /** Redirect for a callback with `?error=`; honours the flow's `returnTo`. */
+  async errorRedirectForState(state: string | undefined, reason: string): Promise<string> {
+    let ctx = EMPTY_OAUTH_CONTEXT
+    if (state) {
+      const { data } = await this.sentryRepository.findOAuthStateByState(state)
+      ctx = contextFromStateRow(data)
+      if (data) await this.sentryRepository.deleteOAuthStateByState(state)
+    }
+    return buildOAuthRedirect(ctx.returnTo, { sentry: 'error', reason })
+  }
+
   /**
    * Sentry's install redirect URL shape:
    *   `<redirect_uri>?installationId=<uuid>&code=<>&state=<>`
@@ -108,17 +129,17 @@ export class SentryOAuthService {
     state: string,
     installationId: string,
   ): Promise<string> {
-    const errorRedirect = (reason: string) =>
-      `${this.frontendUrl}/hub/connections?sentry=error&reason=${reason}`
-
     const { data: stateRow } = await this.sentryRepository.findOAuthStateByState(state)
 
     if (!stateRow) {
       this.logger.warn(`Sentry OAuth state not found (state=${state})`)
-      return errorRedirect('state_invalid')
+      return buildOAuthRedirect(null, { sentry: 'error', reason: 'state_invalid' })
     }
 
     const userId = stateRow.user_id as string
+    const ctx = contextFromStateRow(stateRow)
+    const errorRedirect = (reason: string) =>
+      buildOAuthRedirect(ctx.returnTo, { sentry: 'error', reason })
     const connectionName = (stateRow.name as string | null) ?? 'Sentry'
 
     try {
@@ -176,47 +197,77 @@ export class SentryOAuthService {
       }
 
       // Step 5 — persist. Same shape as `connections_calendly`.
-      const { data: conn, error: connErr } = await this.connectionsRepository.insert({
-        name: connectionName,
-        type: 'sentry',
-        user_id: userId,
-      })
-
-      if (connErr) {
-        this.logger.error(
-          fmtFailure('Sentry create connection row', connErr, { userId }),
-        )
-        return errorRedirect('credentials_save')
-      }
-
-      const { error: credErr } = await this.sentryRepository.insert({
-        connection_id: conn.id,
+      const credentials = {
         access_token: encryptForUser(tokens.token, userId),
         refresh_token: encryptForUser(tokens.refreshToken, userId),
         expires_at: expiresAtIso,
         org_slug: orgSlug,
         installation_id: installationId,
-      })
-
-      if (credErr) {
-        this.logger.error(
-          fmtFailure('Sentry insert credentials', credErr, {
-            userId,
-            connectionId: conn.id,
-          }),
-        )
-        await this.connectionsRepository.deleteById(conn.id)
-        return errorRedirect('credentials_save')
       }
 
+      const reconnectId = await this.oauthContext.reconnectTarget(ctx, userId, 'sentry')
+      let connectionId: string
+      if (reconnectId) {
+        // Reconnect in place — same connection id, so its views keep working.
+        const { error } = await this.oauthContext.replaceCredentials(
+          'connections_sentry',
+          reconnectId,
+          credentials,
+        )
+        if (error) {
+          this.logger.error(
+            fmtFailure('Sentry replace credentials', error, { userId, connectionId: reconnectId }),
+          )
+          return errorRedirect('credentials_save')
+        }
+        connectionId = reconnectId
+      } else {
+        const { data: conn, error: connErr } = await this.connectionsRepository.insert({
+          name: connectionName,
+          type: 'sentry',
+          user_id: userId,
+          project_id: ctx.projectId,
+        })
+
+        if (connErr) {
+          this.logger.error(
+            fmtFailure('Sentry create connection row', connErr, { userId }),
+          )
+          return errorRedirect('credentials_save')
+        }
+
+        const { error: credErr } = await this.sentryRepository.insert({
+          connection_id: conn.id,
+          ...credentials,
+        })
+
+        if (credErr) {
+          this.logger.error(
+            fmtFailure('Sentry insert credentials', credErr, {
+              userId,
+              connectionId: conn.id,
+            }),
+          )
+          await this.connectionsRepository.deleteById(conn.id)
+          return errorRedirect('credentials_save')
+        }
+        connectionId = conn.id as string
+      }
+
+      this.health.forget(connectionId)
+      await this.health.markOk(connectionId)
       this.logger.log(
-        fmtOp('Sentry connected', {
+        fmtOp(reconnectId ? 'Sentry reconnected' : 'Sentry connected', {
           userId,
-          connectionId: conn.id,
+          connectionId,
           orgSlug,
         }),
       )
-      return `${this.frontendUrl}/hub/connections?sentry=connected`
+      return buildOAuthRedirect(ctx.returnTo, {
+        sentry: 'connected',
+        connectionId,
+        reconnected: reconnectId ? '1' : null,
+      })
     } finally {
       await this.sentryRepository.deleteOAuthStateByState(state)
     }

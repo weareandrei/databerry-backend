@@ -365,6 +365,20 @@ export class ConnectionsRepository {
     return this.supabaseService.getClient().from('connections_stripe').insert(row)
   }
 
+  /** Stripe Connect OAuth state (scripts/2026-12-oauth-context.sql). */
+  findStripeOAuthState(state: string) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_oauth_state')
+      .select('*')
+      .eq('state', state)
+      .maybeSingle()
+  }
+
+  deleteStripeOAuthState(state: string) {
+    return this.supabaseService.getClient().from('stripe_oauth_state').delete().eq('state', state)
+  }
+
   getManualApiKey(connectionId: string) {
     return this.supabaseService
       .getClient()

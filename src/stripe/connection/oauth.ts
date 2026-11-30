@@ -7,7 +7,16 @@ import {
 import { ConnectionsRepository } from '../../connections/connections.repository'
 import { StripeBackfillService } from '../sync/backfill.service'
 import { StripeApiClient } from '../stripe-api.client'
+import { randomBytes } from 'crypto'
 import { encryptForUser } from '../../common/crypto/encryption'
+import { isMissingTableError, warnOnce } from '../../common/schema-compat'
+import { ConnectionHealthService } from '../../connections/connection-health.service'
+import {
+  contextFromStateRow,
+  EMPTY_OAUTH_CONTEXT,
+  OAuthContextService,
+  type OAuthContext,
+} from '../../connections/oauth-context'
 
 /**
  * Reason codes shared with the frontend `useOAuthCallback` hook —
@@ -27,6 +36,9 @@ export type OAuthFailureReason =
   | 'unknown'
 
 export class OAuthCallbackError extends Error {
+  /** The flow's `returnTo`, once the state has been resolved. */
+  returnTo: string | null = null
+
   constructor(
     public readonly reason: OAuthFailureReason,
     message: string,
@@ -36,6 +48,18 @@ export class OAuthCallbackError extends Error {
   }
 }
 
+export interface StripeOAuthResult {
+  connectionId: string
+  returnTo: string | null
+  /** True when an existing connection got new credentials instead of a new one being created. */
+  reconnected: boolean
+  /** True when the product picker should be shown (new connection, or a different Stripe account). */
+  pickProducts: boolean
+}
+
+const STATE_TABLE = 'stripe_oauth_state'
+
+
 @Injectable()
 export class StripeOAuthService {
   private readonly logger = new Logger(StripeOAuthService.name)
@@ -43,16 +67,37 @@ export class StripeOAuthService {
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly backfillService: StripeBackfillService,
+    private readonly oauthContext: OAuthContextService,
+    private readonly health: ConnectionHealthService,
   ) {}
 
-  getOAuthUrl(userId: string): string {
+  async getOAuthUrl(userId: string, ctx: OAuthContext = EMPTY_OAUTH_CONTEXT): Promise<string> {
     const clientId = process.env.STRIPE_CLIENT_ID
     if (!clientId) throw new InternalServerErrorException('STRIPE_CLIENT_ID not set')
 
     const backendUrl =
       process.env.WEBHOOK_BASE_URL ?? `http://localhost:${process.env.PORT ?? 3008}`
     const redirectUri = `${backendUrl}/stripe/oauth/callback`
-    const state = Buffer.from(userId).toString('base64')
+
+    // A random, single-use state stored server-side (like the other
+    // providers). Until scripts/2026-12-oauth-context.sql creates
+    // `stripe_oauth_state`, fall back to the legacy state — the
+    // base64-encoded user id — and drop the context.
+    let state = randomBytes(16).toString('hex')
+    const { error } = await this.oauthContext.insertState(STATE_TABLE, { state, user_id: userId }, ctx)
+    if (error) {
+      if (!isMissingTableError(error)) {
+        this.logger.error(`Failed to store Stripe OAuth state for user ${userId}: ${error.message}`)
+        throw new Error('Failed to store OAuth state: ' + error.message)
+      }
+      warnOnce(
+        this.logger,
+        'stripe_oauth_state',
+        `${STATE_TABLE} is missing — Stripe OAuth uses the legacy user-id state and ignores ` +
+          'projectId / reconnect / returnTo. Apply scripts/2026-12-oauth-context.sql.',
+      )
+      state = Buffer.from(userId).toString('base64')
+    }
 
     const params = new URLSearchParams({
       response_type: 'code',
@@ -66,15 +111,58 @@ export class StripeOAuthService {
     return `https://connect.stripe.com/oauth/authorize?${params.toString()}`
   }
 
-  async handleOAuthCallback(code: string, state: string): Promise<{ connectionId: string }> {
-    let userId: string
-    try {
-      userId = Buffer.from(state, 'base64').toString('utf8')
-    } catch {
-      this.logger.warn(`Stripe OAuth state decode failed (state=${state})`)
+  /**
+   * Resolve a callback's `state` to the user + flow context, consuming the
+   * stored row. Legacy base64-user-id states are accepted only while the
+   * state table doesn't exist (otherwise anyone could forge one for any
+   * user id).
+   */
+  async resolveState(state: string | undefined): Promise<{ userId: string; ctx: OAuthContext }> {
+    if (!state) throw new OAuthCallbackError('state_invalid', 'Missing state parameter')
+    const { data, error } = await this.connectionsRepository.findStripeOAuthState(state)
+    if (error && isMissingTableError(error)) {
+      const userId = Buffer.from(state, 'base64').toString('utf8')
+      if (!/^[0-9a-f-]{36}$/i.test(userId)) {
+        throw new OAuthCallbackError('state_invalid', 'Invalid state parameter')
+      }
+      return { userId, ctx: EMPTY_OAUTH_CONTEXT }
+    }
+    if (error || !data) {
+      this.logger.warn(`Stripe OAuth state not found (state=${state})`)
       throw new OAuthCallbackError('state_invalid', 'Invalid state parameter')
     }
+    await this.connectionsRepository.deleteStripeOAuthState(state)
+    return { userId: data.user_id as string, ctx: contextFromStateRow(data) }
+  }
 
+  /** `returnTo` for a callback with `?error=` (consumes the state). */
+  async returnToForState(state: string | undefined): Promise<string | null> {
+    try {
+      return (await this.resolveState(state)).ctx.returnTo
+    } catch {
+      return null
+    }
+  }
+
+  async handleOAuthCallback(code: string, state: string): Promise<StripeOAuthResult> {
+    const { userId, ctx } = await this.resolveState(state)
+    try {
+      return await this.completeOAuth(code, userId, ctx)
+    } catch (err) {
+      const wrapped =
+        err instanceof OAuthCallbackError
+          ? err
+          : new OAuthCallbackError('unknown', err instanceof Error ? err.message : String(err))
+      wrapped.returnTo = ctx.returnTo
+      throw wrapped
+    }
+  }
+
+  private async completeOAuth(
+    code: string,
+    userId: string,
+    ctx: OAuthContext,
+  ): Promise<StripeOAuthResult> {
     this.logger.log(`\n  ► handleOAuthCallback\n  userId : ${userId}`)
 
     const secretKey = process.env.STRIPE_SECRET_KEY
@@ -159,10 +247,49 @@ export class StripeOAuthService {
 
     await this.backfillService.upsertAccountRow(accountRow)
 
+    const credentials = {
+      stripe_account_id: stripeAccountId,
+      access_token: encryptForUser(accessToken, userId),
+      refresh_token: refreshToken ? encryptForUser(refreshToken, userId) : null,
+      scope: scope ?? null,
+    }
+
+    const reconnectId = await this.oauthContext.reconnectTarget(ctx, userId, 'stripe')
+    if (reconnectId) {
+      // Reconnect in place — same connection id, so views and the product
+      // filter keep working. A different Stripe account invalidates the
+      // product filter (its ids belong to the old account).
+      const { data: current } = await this.connectionsRepository.findCredentialContext(
+        reconnectId,
+        'connections_stripe',
+      )
+      const accountChanged = !!current && current.stripe_account_id !== stripeAccountId
+      const { error } = await this.oauthContext.replaceCredentials('connections_stripe', reconnectId, {
+        ...credentials,
+        ...(accountChanged ? { tracked_product_ids: [] } : {}),
+      })
+      if (error) {
+        this.logger.error(`  ✗ Failed to replace connections_stripe\n  ${error.message}`)
+        throw new OAuthCallbackError('credentials_save', error.message)
+      }
+      this.health.forget(reconnectId)
+      await this.health.markOk(reconnectId)
+      this.backfillService.kickBackfillOnConnect(accountRow.id)
+      this.logger.log(`  ✓ Stripe connection reconnected\n  connection_id : ${reconnectId}`)
+      return {
+        connectionId: reconnectId,
+        returnTo: ctx.returnTo,
+        reconnected: true,
+        pickProducts: accountChanged || !current,
+      }
+    }
+
     const { data: connection, error: connError } = await this.connectionsRepository.insert({
       name: 'Stripe',
       type: 'stripe',
       user_id: userId,
+      // The project the flow was started from (null → Common).
+      project_id: ctx.projectId,
     })
 
     if (connError) {
@@ -172,10 +299,7 @@ export class StripeOAuthService {
 
     const { error: stripeError } = await this.connectionsRepository.insertOAuthCredential({
       connection_id: connection.id,
-      stripe_account_id: stripeAccountId,
-      access_token: encryptForUser(accessToken, userId),
-      refresh_token: refreshToken ? encryptForUser(refreshToken, userId) : null,
-      scope: scope ?? null,
+      ...credentials,
     })
 
     if (stripeError) {
@@ -192,6 +316,6 @@ export class StripeOAuthService {
     this.backfillService.kickBackfillOnConnect(accountRow.id)
 
     this.logger.log(`  ✓ Stripe connection created\n  connection_id : ${connection.id}`)
-    return { connectionId: connection.id }
+    return { connectionId: connection.id, returnTo: ctx.returnTo, reconnected: false, pickProducts: true }
   }
 }
