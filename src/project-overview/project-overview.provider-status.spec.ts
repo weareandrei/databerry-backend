@@ -36,10 +36,10 @@ function makeService(opts: {
     none,
     none,
     posthogCredentials as never,
-    none,
     { get: async () => ({}) } as never,
     ga as never,
     health as never,
+    none,
   )
   jest
     .spyOn(svc as unknown as { pickTrafficProvider: () => Promise<unknown> }, 'pickTrafficProvider')

@@ -18,6 +18,7 @@ import {
 } from '../common/safe-outbound-url'
 import { OwnershipService } from '../common/ownership.service'
 import { ConnectionsRepository } from './connections.repository'
+import { isInProjectScope } from './connection-scope'
 import { verifyPosthogProjectAccess } from '../posthog/connection/verify'
 import { VercelApiClient } from '../vercel/vercel-api.client'
 
@@ -67,14 +68,23 @@ export class ConnectionsService {
     private readonly ownership: OwnershipService,
   ) {}
 
-  async getConnections(userId: string) {
+  /**
+   * All of the user's connections, or — with `projectId` — the ones the
+   * project's Connections page lists: scoped to it or Common ('list' in
+   * connection-scope.ts).
+   */
+  async getConnections(userId: string, projectId?: string) {
+    if (projectId) await this.ownership.assertProject(projectId, userId)
     const { data, error } = await this.connectionsRepository.findByUserIdWithJoins(userId)
 
     if (error) {
       this.logger.warn(`getConnections failed for user ${userId}: ${error.message}`)
       throw new Error(error.message)
     }
-    return data.map(this.toCamel)
+    const rows = projectId
+      ? data.filter(row => isInProjectScope(row.project_id as string | null, projectId, 'list'))
+      : data
+    return rows.map(this.toCamel)
   }
 
   async getConnectionById(connectionId: string, userId: string) {

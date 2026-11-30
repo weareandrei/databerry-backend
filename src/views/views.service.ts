@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { ConnectionsRepository } from '../connections/connections.repository'
+import { isInProjectScope } from '../connections/connection-scope'
 import { PosthogLifecycleService } from '../posthog/lifecycle/hog-function'
 import { OwnershipService } from '../common/ownership.service'
 import { todayInTz } from '../common/tz'
@@ -224,7 +225,7 @@ export class ViewsService {
           `Connection type "${conn.type}" does not match view connection_type "${dto.connectionType}"`,
         )
       }
-      if (conn.project_id != null && conn.project_id !== dto.projectId) {
+      if (!isInProjectScope(conn.project_id, dto.projectId, 'list')) {
         throw new BadRequestException(
           'Connection is scoped to a different project and is not eligible for this view',
         )
@@ -362,7 +363,7 @@ export class ViewsService {
             `Connection type "${conn.type}" does not match view connection_type "${view.connection_type}"`,
           )
         }
-        if (conn.project_id != null && conn.project_id !== view.project_id) {
+        if (!isInProjectScope(conn.project_id as string | null, view.project_id as string, 'list')) {
           throw new BadRequestException(
             'Connection is scoped to a different project and is not eligible for this view',
           )

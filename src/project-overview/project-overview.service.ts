@@ -2,10 +2,10 @@ import { Injectable, Logger } from '@nestjs/common'
 import { SupabaseService } from '../supabase/supabase.service'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { ConnectionHealthService } from '../connections/connection-health.service'
+import { ConnectionScopeService } from '../connections/connection-scope'
 import type { ConnectionErrorKind, ConnectionStatus } from '../connections/connection-health'
 import { StripeRepository } from '../stripe/stripe.repository'
 import { ProjectsRepository } from '../projects/projects.repository'
-import { UserSettingsService } from '../user-settings/user-settings.service'
 import {
   ProjectSettingsService,
   type ProjectSettings,
@@ -334,10 +334,10 @@ export class ProjectOverviewService {
     private readonly stripeRepository: StripeRepository,
     private readonly projectsRepository: ProjectsRepository,
     private readonly posthogCredentialsService: PosthogCredentialsService,
-    private readonly userSettingsService: UserSettingsService,
     private readonly projectSettingsService: ProjectSettingsService,
     private readonly gaOAuthService: GoogleAnalyticsOAuthService,
     private readonly health: ConnectionHealthService,
+    private readonly scope: ConnectionScopeService,
   ) {}
 
   /**
@@ -399,66 +399,19 @@ export class ProjectOverviewService {
   }
 
   /**
-   * Decides which connection provides traffic/sources for a user+project.
-   *
-   * Priority:
-   *   1. explicit user setting (the one the user picked in Settings as
-   *      "my default traffic source"). May be Common — that's the
-   *      *intentional* opt-in path for "this connection powers every
-   *      project of mine."
-   *   2. A connection scoped to THIS project (`project_id = projectId`)
-   *      — GA first, then PostHog.
-   *   3. null → frontend renders the "No analytics tool connected yet"
-   *      empty state with a CTA to the in-place picker (which can then
-   *      reassign an existing Common connection to this project).
-   *
-   * Notes on the "Common" (`project_id IS NULL`) escape hatch:
-   *
-   *   The old behaviour auto-fell-back to ANY Common GA / PostHog
-   *   connection in step 2 (`.or('project_id.eq.X,project_id.is.null')`).
-   *   That silently leaked data across projects: PostHog has no per-
-   *   domain filter in our HogQL queries (events are commingled across
-   *   every site that points at the same PH project), so a single Common
-   *   PostHog showed IDENTICAL totals on every project's overview tab.
-   *   Users — quite reasonably — read "no GA connected" as "no data"
-   *   and were confused to see numbers anyway.
-   *
-   *   We now require an EXPLICIT decision per project. A Common
-   *   connection can still serve all projects via the preferred-setting
-   *   path (step 1) — but never by accident. The OAuth callback still
-   *   creates new GA/PostHog connections as Common; the user's next
-   *   step is to assign them via the TrafficConnectionPicker (which
-   *   already exists for the empty-state CTA).
+   * The connection that provides traffic/sources for a user+project, or
+   * null → frontend renders the "No analytics tool connected yet" empty
+   * state. The rules (preferred connection, then project-scoped GA, then
+   * project-scoped PostHog; Common only via the preference) live in
+   * `connections/connection-scope.ts` — see 'traffic' there.
    */
   private async pickTrafficProvider(
     userId: string,
     projectId: string,
   ): Promise<TrafficProvider | null> {
-    const settings = await this.userSettingsService.get(userId)
-
-    if (settings.preferredTrafficConnectionId) {
-      const { data } = await this.connectionsRepository.findPreferredTrafficConnection(
-        settings.preferredTrafficConnectionId,
-        userId,
-        projectId,
-      )
-      if (data && (data.type === 'google_analytics' || data.type === 'posthog')) {
-        return { type: data.type as 'google_analytics' | 'posthog', connectionId: data.id as string }
-      }
-    }
-
-    // Strict project-specific lookup. No `.or(project_id.is.null)` —
-    // see the docstring above for why Common is no longer an auto-pick.
-    for (const type of ['google_analytics', 'posthog'] as const) {
-      const { data } = await this.connectionsRepository.findProjectScopedByType(
-        userId,
-        type,
-        projectId,
-      )
-      if (data) return { type, connectionId: data.id as string }
-    }
-
-    return null
+    const [first] = await this.scope.resolveProjectConnections(userId, projectId, 'traffic')
+    if (!first) return null
+    return { type: first.type as TrafficProvider['type'], connectionId: first.id }
   }
 
   private granularity(mode: OverviewMode): BucketGranularity {
@@ -1187,11 +1140,12 @@ export class ProjectOverviewService {
 
   /**
    * Helper: sum stripe revenue across every Stripe connection (manual or
-   * Connect) eligible for this project. "Eligible" = `project_id = :projectId`
-   * OR `project_id IS NULL` (Common, shared across all projects).
+   * Connect) eligible for this project — 'revenue' in
+   * `connections/connection-scope.ts`: `project_id = :projectId` OR
+   * `project_id IS NULL` (Common, shared across all projects).
    *
-   * NOTE on the Common include (unlike `pickTrafficProvider` which now
-   * excludes Common): Stripe doesn't have the per-domain mixing problem
+   * NOTE on the Common include (unlike traffic, which excludes Common):
+   * Stripe doesn't have the per-domain mixing problem
    * that the traffic providers do — Stripe charges are inherently
    * account-scoped (one Stripe account = one set of charges), and the
    * per-account dedup below (`accountsCoveredUnfiltered`) keeps two
@@ -1225,10 +1179,7 @@ export class ProjectOverviewService {
     gran: BucketGranularity,
     tz: string,
   ): Promise<RevenueBuckets> {
-    const { data: conns } = await this.connectionsRepository.findStripeConnectionsForProject(
-      userId,
-      projectId,
-    )
+    const conns = await this.scope.resolveProjectConnections(userId, projectId, 'revenue')
 
     if (!conns || conns.length === 0) return { currency: null, buckets: [] }
 

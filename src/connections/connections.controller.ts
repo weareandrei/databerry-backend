@@ -26,9 +26,10 @@ import type { AuthenticatedRequest } from '../common/types'
 export class ConnectionsController {
   constructor(private readonly connectionsService: ConnectionsService) {}
 
+  /** `?projectId=` → only what that project's Connections page lists (project + Common). */
   @Get()
-  getAll(@Req() req: AuthenticatedRequest) {
-    return this.connectionsService.getConnections(req.authUser.id)
+  getAll(@Req() req: AuthenticatedRequest, @Query('projectId') projectId?: string) {
+    return this.connectionsService.getConnections(req.authUser.id, projectId || undefined)
   }
 
   @Get(':id')

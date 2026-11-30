@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { ConnectionHealthService } from '../connections/connection-health.service'
+import { ConnectionScopeService } from '../connections/connection-scope'
 import { PeopleRepository } from './people.repository'
 import { PeopleSyncStatus } from './sync-status'
 import { StripeSync } from './sync-connectors/stripe.sync'
@@ -46,6 +47,7 @@ export class PeopleSyncService {
     private readonly stripeSync: StripeSync,
     private readonly posthogSync: PosthogSync,
     private readonly health: ConnectionHealthService,
+    private readonly scope: ConnectionScopeService,
   ) {}
 
   /**
@@ -144,14 +146,9 @@ export class PeopleSyncService {
    * decoupled from how each platform tracks resume position.
    */
   private async projectNeedsResync(userId: string, projectId: string): Promise<boolean> {
-    const { data: connections, error } = await this.connectionsRepository.findConnections({
-      userId,
-      types: PEOPLE_SYNC_CONNECTION_TYPES,
-      projectId,
-    })
-    if (error) throw new Error(error.message)
-
-    const syncableConnections = (connections ?? []) as unknown as UserConnection[]
+    // Project-scoped only — 'people' in connections/connection-scope.ts.
+    const syncableConnections: UserConnection[] =
+      await this.scope.resolveProjectConnections(userId, projectId, 'people')
     if (syncableConnections.length === 0) {
       // No project-scoped people source — still run a pass when orphan
       // people rows remain (e.g. from the old Common-connection leak, or
@@ -218,15 +215,9 @@ export class PeopleSyncService {
     userId: string,
     projectId: string,
   ): Promise<ProjectPeopleSyncResult> {
-    const { data: connections, error } =
-      await this.connectionsRepository.findConnections({
-        userId,
-        types: PEOPLE_SYNC_CONNECTION_TYPES,
-        projectId,
-      })
-    if (error) throw new Error(error.message)
-
-    const syncable = (connections ?? []) as unknown as UserConnection[]
+    // Project-scoped only — 'people' in connections/connection-scope.ts.
+    const syncable: UserConnection[] =
+      await this.scope.resolveProjectConnections(userId, projectId, 'people')
     if (syncable.length === 0) {
       // Nothing to pull — clear any orphan people left behind by a
       // prior Common-connection sync or a reassigned connection.
@@ -337,12 +328,10 @@ export class PeopleSyncService {
   }
 }
 
-/**
- * Connection types that expose customers/users and have a people
- * sync wired. Keep in sync with the `switch` in
- * `syncPeopleFromConnection` — add a type here AND a case there together.
- */
-const PEOPLE_SYNC_CONNECTION_TYPES = ['stripe', 'stripe_manual', 'posthog']
+// The connection types people sync handles are listed under 'people' in
+// `PURPOSE_TYPES` (connections/connection-scope.ts). Keep that list in sync
+// with the `switch` in `syncPeopleFromConnection` — add a type there AND a
+// case here together.
 
 /**
  * How long a connection's people data is considered fresh. A `GET /people`

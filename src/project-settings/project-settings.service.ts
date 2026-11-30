@@ -1,5 +1,6 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger } from '@nestjs/common'
 import { OwnershipService } from '../common/ownership.service'
+import { isInProjectScope } from '../connections/connection-scope'
 import { ProjectsRepository } from '../projects/projects.repository'
 import { ProjectSettingsRepository } from './project-settings.repository'
 
@@ -58,7 +59,7 @@ export class ProjectSettingsService {
       // connections and eligible for this project (scoped to it, or Common).
       if (dto.conversionConnectionId) {
         const conn = await this.ownership.getOwnedConnection(dto.conversionConnectionId, userId)
-        if (conn.project_id != null && conn.project_id !== projectId) {
+        if (!isInProjectScope(conn.project_id, projectId, 'list')) {
           throw new BadRequestException(
             'Connection is scoped to a different project and is not eligible for this project',
           )
