@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { SupabaseService } from '../supabase/supabase.service'
 import { ConnectionsRepository } from '../connections/connections.repository'
+import { ConnectionHealthService } from '../connections/connection-health.service'
+import type { ConnectionErrorKind, ConnectionStatus } from '../connections/connection-health'
 import { StripeRepository } from '../stripe/stripe.repository'
 import { ProjectsRepository } from '../projects/projects.repository'
 import { UserSettingsService } from '../user-settings/user-settings.service'
@@ -65,6 +67,31 @@ export type TrafficProvider =
   | { type: 'google_analytics'; connectionId: string }
   | { type: 'posthog'; connectionId: string }
 
+/**
+ * How the traffic provider answered THIS request — lets the frontend tell
+ * apart the three states that used to look identical:
+ *   - `provider: null`                       → nothing connected (show "connect")
+ *   - `provider` set, `providerStatus: 'ok'` → connected, data is real
+ *                                              (possibly empty)
+ *   - `provider` set, any other status       → connected but failing:
+ *       'needs_reauth' — reconnect (`providerConnectionId` is the one to
+ *                        reconnect), 'needs_setup' — GA property not
+ *                        selected, 'error' — provider error, try later.
+ * Absent when the request didn't query the provider (e.g. the Users tab
+ * on GA, or a revenue-only chart).
+ */
+export type OverviewProviderStatus = ConnectionStatus
+
+/** Added to every traffic-backed overview response. */
+export interface OverviewProviderHealth {
+  providerStatus?: OverviewProviderStatus
+  /** The connection behind `provider` (set whenever `provider` is). */
+  providerConnectionId?: string
+}
+
+/** Result of one guarded provider call. */
+type ProviderCall<T> = { ok: true; value: T } | { ok: false; status: ConnectionErrorKind }
+
 export interface OverviewBucket {
   label: string
   total: number
@@ -79,9 +106,12 @@ export interface OverviewChartResponse {
   primaryUnavailable?: boolean
   secondaryUnavailable?: boolean
   trafficProvider: 'google_analytics' | 'posthog' | null
+  /** Status of `trafficProvider` for this request — see `OverviewProviderStatus`. */
+  providerStatus?: OverviewProviderStatus
+  providerConnectionId?: string
 }
 
-export interface OverviewSourcesResponse {
+export interface OverviewSourcesResponse extends OverviewProviderHealth {
   sources: { source: string; label: string; color: string; visitors: number; share: number }[]
   /**
    * `null` when no traffic provider is connected for this project,
@@ -119,7 +149,7 @@ export interface OverviewCountry {
   share: number
 }
 
-export interface OverviewCountriesResponse {
+export interface OverviewCountriesResponse extends OverviewProviderHealth {
   countries: OverviewCountry[]
   /**
    * `null` when no provider is connected, `'google_analytics'` when GA
@@ -138,7 +168,7 @@ export interface OverviewPage {
   share: number
 }
 
-export interface OverviewPagesResponse {
+export interface OverviewPagesResponse extends OverviewProviderHealth {
   pages: OverviewPage[]
   /** Same provider semantics as the countries response. Pages are
    *  supported on BOTH providers (GA via `pagePath`, PostHog via
@@ -146,7 +176,7 @@ export interface OverviewPagesResponse {
   provider: 'google_analytics' | 'posthog' | null
 }
 
-export interface OverviewUsersResponse {
+export interface OverviewUsersResponse extends OverviewProviderHealth {
   users: OverviewUser[]
   /**
    * `null` when no connection is configured, `'google_analytics'` when the
@@ -183,6 +213,11 @@ interface ChartFetchContext {
   provider: TrafficProvider | null
   projectSettings: ProjectSettings
   buckets: Bucket[]
+  /**
+   * Worst outcome of the traffic-provider calls made so far for this
+   * chart (`null` = none made). First failure wins over 'ok'.
+   */
+  trafficStatus: OverviewProviderStatus | null
 }
 
 interface Bucket {
@@ -302,7 +337,66 @@ export class ProjectOverviewService {
     private readonly userSettingsService: UserSettingsService,
     private readonly projectSettingsService: ProjectSettingsService,
     private readonly gaOAuthService: GoogleAnalyticsOAuthService,
+    private readonly health: ConnectionHealthService,
   ) {}
+
+  /**
+   * Run one call against a provider connection: record the outcome on
+   * the connection's health and turn a throw into `{ ok: false, status }`
+   * so the caller can report *why* data is missing instead of returning
+   * an empty result that reads as "nothing connected".
+   */
+  private async callProvider<T>(connectionId: string, work: () => Promise<T>): Promise<ProviderCall<T>> {
+    try {
+      const value = await work()
+      await this.health.markOk(connectionId)
+      return { ok: true, value }
+    } catch (err) {
+      this.logger.warn(`provider call failed (connection=${connectionId}): ${String(err)}`)
+      const status = await this.health.markFailure(connectionId, err)
+      return { ok: false, status }
+    }
+  }
+
+  /** `callProvider` for the chart's traffic provider: also folds the outcome into `ctx.trafficStatus`. */
+  private async callTraffic<T>(
+    ctx: { trafficStatus: OverviewProviderStatus | null },
+    connectionId: string,
+    work: () => Promise<T>,
+  ): Promise<ProviderCall<T>> {
+    const res = await this.callProvider(connectionId, work)
+    if (!res.ok) {
+      if (ctx.trafficStatus === null || ctx.trafficStatus === 'ok') ctx.trafficStatus = res.status
+    } else if (ctx.trafficStatus === null) {
+      ctx.trafficStatus = 'ok'
+    }
+    return res
+  }
+
+  /** PostHog credentials, or throw (a missing credential row is a broken connection, not "no data"). */
+  private async requirePosthog(connectionId: string) {
+    const ph = await getPosthogCredentials(connectionId, this.posthogCredentialsService)
+    if (!ph) throw new Error('PostHog credentials not found for this connection')
+    return new PosthogApiClient(ph)
+  }
+
+  /** GA access token + selected property (throws `needs_setup` when none is selected). */
+  private async gaClientFor(connectionId: string) {
+    const token = await this.gaOAuthService.ensureFreshToken(connectionId)
+    const propertyId = await this.gaOAuthService.getPropertyId(connectionId)
+    return { client: new GoogleAnalyticsDataClient(token, connectionId), propertyId }
+  }
+
+  /** `providerStatus` / `providerConnectionId` fields for a response. */
+  private healthFields(
+    provider: TrafficProvider,
+    status: OverviewProviderStatus | null | undefined,
+  ): OverviewProviderHealth {
+    return {
+      providerConnectionId: provider.connectionId,
+      ...(status ? { providerStatus: status } : {}),
+    }
+  }
 
   /**
    * Decides which connection provides traffic/sources for a user+project.
@@ -421,6 +515,7 @@ export class ProjectOverviewService {
       provider,
       projectSettings,
       buckets,
+      trafficStatus: null,
     }
 
     // Accumulators keyed by bucket index — mutated in place by the two
@@ -448,7 +543,7 @@ export class ProjectOverviewService {
     // `visitors`; pageviews/conversions/revenue sum correctly.
     const totalPrimaryOverride =
       primaryMetric === 'visitors' && !primaryUnavailable
-        ? await this.fetchVisitorsTotal(ctx.provider, dateFrom, dateTo, tz)
+        ? await this.fetchVisitorsTotal(ctx.provider, dateFrom, dateTo, tz, ctx)
         : undefined
 
     return this.buildChartResponse({
@@ -461,6 +556,7 @@ export class ProjectOverviewService {
       primaryUnavailable,
       secondaryUnavailable,
       provider,
+      trafficStatus: ctx.trafficStatus,
     })
   }
 
@@ -529,76 +625,68 @@ export class ProjectOverviewService {
     if (primaryMetric === 'visitors' || primaryMetric === 'pageviews') {
       if (!provider) return { unavailable: true }
       if (provider.type === 'google_analytics') {
-        try {
-          const token = await this.gaOAuthService.ensureFreshToken(provider.connectionId)
-          const propertyId = await this.gaOAuthService.getPropertyId(provider.connectionId)
-          const gaClient = new GoogleAnalyticsDataClient(token, provider.connectionId)
+        const res = await this.callTraffic(ctx, provider.connectionId, async () => {
+          const { client, propertyId } = await this.gaClientFor(provider.connectionId)
           if (primaryMetric === 'visitors') {
-            const rows = await gaClient.fetchSourcesByBucket(propertyId, dateFrom, dateTo, gran)
-            this.assignSourceRows(buckets, byBucketTotal, byBucketSources, rows)
-          } else {
-            const rows = await gaClient.fetchMetricByBucket(
-              propertyId,
-              'screenPageViews',
-              dateFrom,
-              dateTo,
-              gran,
-            )
-            this.assignFlatRows(buckets, byBucketTotal, byBucketSources, rows, 'Total')
+            const rows = await client.fetchSourcesByBucket(propertyId, dateFrom, dateTo, gran)
+            return () => this.assignSourceRows(buckets, byBucketTotal, byBucketSources, rows)
           }
-          return { unavailable: false }
-        } catch (err) {
-          this.logger.warn(`GA fetch failed: ${String(err)}`)
-          return { unavailable: true }
-        }
+          const rows = await client.fetchMetricByBucket(
+            propertyId,
+            'screenPageViews',
+            dateFrom,
+            dateTo,
+            gran,
+          )
+          return () => this.assignFlatRows(buckets, byBucketTotal, byBucketSources, rows, 'Total')
+        })
+        if (!res.ok) return { unavailable: true }
+        res.value()
+        return { unavailable: false }
       }
       // PostHog — the metric decides the aggregation: 'visitors'
       // counts DISTINCT people, 'pageviews' counts raw $pageview
       // events. These used to be the same query (count()), which is
       // why the chart's "Visitors" never matched PostHog's own
       // unique-visitor numbers.
-      try {
-        const ph = await getPosthogCredentials(provider.connectionId, this.posthogCredentialsService)
-        if (!ph) return { unavailable: true }
-        const rows = await fetchPosthogSourcesByBucket(
-          new PosthogApiClient(ph),
+      const res = await this.callTraffic(ctx, provider.connectionId, async () =>
+        fetchPosthogSourcesByBucket(
+          await this.requirePosthog(provider.connectionId),
           dateFrom,
           dateTo,
           gran,
           this.logger,
           tz,
           primaryMetric === 'visitors' ? 'visitors' : 'pageviews',
-        )
-        this.assignSourceRows(buckets, byBucketTotal, byBucketSources, rows, 'posthog')
-        return { unavailable: false }
-      } catch (err) {
-        this.logger.warn(`PostHog fetch failed: ${String(err)}`)
-        return { unavailable: true }
-      }
+        ),
+      )
+      if (!res.ok) return { unavailable: true }
+      this.assignSourceRows(buckets, byBucketTotal, byBucketSources, res.value, 'posthog')
+      return { unavailable: false }
     }
 
     if (primaryMetric === 'conversions') {
       if (!projectSettings.conversionConnectionId || !projectSettings.conversionEvent) {
         return { unavailable: true }
       }
-      try {
-        const ph = await getPosthogCredentials(projectSettings.conversionConnectionId, this.posthogCredentialsService)
-        if (!ph) return { unavailable: true }
-        const rows = await fetchPosthogEventCountByBucket(
-          new PosthogApiClient(ph),
-          projectSettings.conversionEvent,
+      const conversionConnectionId = projectSettings.conversionConnectionId
+      const conversionEvent = projectSettings.conversionEvent
+      // Not the traffic provider, so it doesn't feed `providerStatus` —
+      // but its health is still recorded on its own connection.
+      const res = await this.callProvider(conversionConnectionId, async () =>
+        fetchPosthogEventCountByBucket(
+          await this.requirePosthog(conversionConnectionId),
+          conversionEvent,
           dateFrom,
           dateTo,
           gran,
           this.logger,
           tz,
-        )
-        this.assignFlatRows(buckets, byBucketTotal, byBucketSources, rows, 'Conversions')
-        return { unavailable: false }
-      } catch (err) {
-        this.logger.warn(`Conversions fetch failed: ${String(err)}`)
-        return { unavailable: true }
-      }
+        ),
+      )
+      if (!res.ok) return { unavailable: true }
+      this.assignFlatRows(buckets, byBucketTotal, byBucketSources, res.value, 'Conversions')
+      return { unavailable: false }
     }
 
     // revenue — Stripe charges aggregated per bucket. The unique
@@ -667,32 +755,24 @@ export class ProjectOverviewService {
 
     if (secondaryMetric === 'bounce_rate' || secondaryMetric === 'avg_session_sec') {
       if (provider?.type !== 'google_analytics') return { unavailable: true, total: null }
-      try {
-        const token = await this.gaOAuthService.ensureFreshToken(provider.connectionId)
-        const propertyId = await this.gaOAuthService.getPropertyId(provider.connectionId)
-        const metric = secondaryMetric === 'bounce_rate' ? 'bounceRate' : 'averageSessionDuration'
-        const rows = await new GoogleAnalyticsDataClient(token, provider.connectionId).fetchMetricByBucket(
-          propertyId,
-          metric,
-          dateFrom,
-          dateTo,
-          gran,
-        )
-        const byKey = new Map(rows.map(r => [r.bucketKey, r.value]))
-        let count = 0
-        let sum = 0
-        for (let i = 0; i < buckets.length; i++) {
-          const v = byKey.get(buckets[i].gaKey) ?? null
-          bySecondary[i] = v
-          if (v != null) {
-            sum += v
-            count++
-          }
+      const metric = secondaryMetric === 'bounce_rate' ? 'bounceRate' : 'averageSessionDuration'
+      const res = await this.callTraffic(ctx, provider.connectionId, async () => {
+        const { client, propertyId } = await this.gaClientFor(provider.connectionId)
+        return client.fetchMetricByBucket(propertyId, metric, dateFrom, dateTo, gran)
+      })
+      if (!res.ok) return { unavailable: true, total: null }
+      const byKey = new Map(res.value.map(r => [r.bucketKey, r.value]))
+      let count = 0
+      let sum = 0
+      for (let i = 0; i < buckets.length; i++) {
+        const v = byKey.get(buckets[i].gaKey) ?? null
+        bySecondary[i] = v
+        if (v != null) {
+          sum += v
+          count++
         }
-        return { unavailable: false, total: count > 0 ? sum / count : null }
-      } catch {
-        return { unavailable: true, total: null }
       }
+      return { unavailable: false, total: count > 0 ? sum / count : null }
     }
 
     // conversion_rate — needs both the traffic provider (denominator =
@@ -701,34 +781,32 @@ export class ProjectOverviewService {
     if (!provider || !projectSettings.conversionConnectionId || !projectSettings.conversionEvent) {
       return { unavailable: true, total: null }
     }
-    try {
-      const sessionsByKey = await this.fetchSessionsByBucket(provider, dateFrom, dateTo, gran, tz)
-      const conversionsByKey = await this.fetchConversionsByBucket(
-        projectSettings.conversionConnectionId,
-        projectSettings.conversionEvent,
-        dateFrom,
-        dateTo,
-        gran,
-        tz,
-      )
-
-      let totalConv = 0
-      let totalSess = 0
-      for (let i = 0; i < buckets.length; i++) {
-        const b = buckets[i]
-        const sessKey =
-          provider.type === 'google_analytics' ? b.gaKey : gran === 'hourly' ? b.phHourlyKey : b.phDailyKey
-        const convKey = gran === 'hourly' ? b.phHourlyKey : b.phDailyKey
-        const sess = sessionsByKey.get(sessKey) ?? 0
-        const conv = conversionsByKey.get(convKey) ?? 0
-        totalConv += conv
-        totalSess += sess
-        bySecondary[i] = sess > 0 ? (conv / sess) * 100 : null
-      }
-      return { unavailable: false, total: totalSess > 0 ? (totalConv / totalSess) * 100 : null }
-    } catch {
-      return { unavailable: true, total: null }
+    const conversionConnectionId = projectSettings.conversionConnectionId
+    const conversionEvent = projectSettings.conversionEvent
+    const sessions = await this.callTraffic(ctx, provider.connectionId, () =>
+      this.fetchSessionsByBucket(provider, dateFrom, dateTo, gran, tz),
+    )
+    if (!sessions.ok) return { unavailable: true, total: null }
+    const conversions = await this.callProvider(conversionConnectionId, () =>
+      this.fetchConversionsByBucket(conversionConnectionId, conversionEvent, dateFrom, dateTo, gran, tz),
+    )
+    if (!conversions.ok) return { unavailable: true, total: null }
+    const sessionsByKey = sessions.value
+    const conversionsByKey = conversions.value
+    let totalConv = 0
+    let totalSess = 0
+    for (let i = 0; i < buckets.length; i++) {
+      const b = buckets[i]
+      const sessKey =
+        provider.type === 'google_analytics' ? b.gaKey : gran === 'hourly' ? b.phHourlyKey : b.phDailyKey
+      const convKey = gran === 'hourly' ? b.phHourlyKey : b.phDailyKey
+      const sess = sessionsByKey.get(sessKey) ?? 0
+      const conv = conversionsByKey.get(convKey) ?? 0
+      totalConv += conv
+      totalSess += sess
+      bySecondary[i] = sess > 0 ? (conv / sess) * 100 : null
     }
+    return { unavailable: false, total: totalSess > 0 ? (totalConv / totalSess) * 100 : null }
   }
 
   /** Sessions per bucket from the traffic provider — used for
@@ -753,9 +831,8 @@ export class ProjectOverviewService {
       )
       return new Map(rows.map(r => [r.bucketKey, r.value]))
     }
-    const ph = await getPosthogCredentials(provider.connectionId, this.posthogCredentialsService)
-    if (!ph) return new Map()
-    const rows = await fetchPosthogSourcesByBucket(new PosthogApiClient(ph), dateFrom, dateTo, gran, this.logger, tz)
+    const client = await this.requirePosthog(provider.connectionId)
+    const rows = await fetchPosthogSourcesByBucket(client, dateFrom, dateTo, gran, this.logger, tz)
     const out = new Map<string, number>()
     for (const r of rows) out.set(r.bucketKey, (out.get(r.bucketKey) ?? 0) + r.value)
     return out
@@ -770,9 +847,8 @@ export class ProjectOverviewService {
     gran: BucketGranularity,
     tz: string,
   ): Promise<Map<string, number>> {
-    const ph = await getPosthogCredentials(connectionId, this.posthogCredentialsService)
-    if (!ph) return new Map()
-    const rows = await fetchPosthogEventCountByBucket(new PosthogApiClient(ph), eventName, dateFrom, dateTo, gran, this.logger, tz)
+    const client = await this.requirePosthog(connectionId)
+    const rows = await fetchPosthogEventCountByBucket(client, eventName, dateFrom, dateTo, gran, this.logger, tz)
     return new Map(rows.map(r => [r.bucketKey, r.value]))
   }
 
@@ -788,25 +864,21 @@ export class ProjectOverviewService {
     dateFrom: string,
     dateTo: string,
     tz: string,
+    ctx?: { trafficStatus: OverviewProviderStatus | null },
   ): Promise<number | null> {
     if (!provider) return null
-    try {
+    const work = async (): Promise<number> => {
       if (provider.type === 'google_analytics') {
-        const token = await this.gaOAuthService.ensureFreshToken(provider.connectionId)
-        const propertyId = await this.gaOAuthService.getPropertyId(provider.connectionId)
-        return await new GoogleAnalyticsDataClient(token, provider.connectionId).fetchVisitorsTotal(
-          propertyId,
-          dateFrom,
-          dateTo,
-        )
+        const { client, propertyId } = await this.gaClientFor(provider.connectionId)
+        return client.fetchVisitorsTotal(propertyId, dateFrom, dateTo)
       }
-      const ph = await getPosthogCredentials(provider.connectionId, this.posthogCredentialsService)
-      if (!ph) return null
-      return await fetchPosthogVisitorsTotal(new PosthogApiClient(ph), dateFrom, dateTo, this.logger, tz)
-    } catch (err) {
-      this.logger.warn(`visitors-total fetch failed: ${String(err)}`)
-      return null
+      const client = await this.requirePosthog(provider.connectionId)
+      return fetchPosthogVisitorsTotal(client, dateFrom, dateTo, this.logger, tz)
     }
+    const res = ctx
+      ? await this.callTraffic(ctx, provider.connectionId, work)
+      : await this.callProvider(provider.connectionId, work)
+    return res.ok ? res.value : null
   }
 
   /** Final assembly: stitch the bucket grid + accumulators into the
@@ -824,8 +896,9 @@ export class ProjectOverviewService {
     primaryUnavailable: boolean
     secondaryUnavailable: boolean
     provider: TrafficProvider | null
+    trafficStatus: OverviewProviderStatus | null
   }): OverviewChartResponse {
-    const { buckets, byBucketTotal, byBucketSources, bySecondary, totalSecondary, totalPrimaryOverride, primaryUnavailable, secondaryUnavailable, provider } = args
+    const { buckets, byBucketTotal, byBucketSources, bySecondary, totalSecondary, totalPrimaryOverride, primaryUnavailable, secondaryUnavailable, provider, trafficStatus } = args
     const outBuckets: OverviewBucket[] = buckets.map((b, i) => ({
       label: b.label,
       total: byBucketTotal[i],
@@ -842,6 +915,7 @@ export class ProjectOverviewService {
       primaryUnavailable: primaryUnavailable || undefined,
       secondaryUnavailable: secondaryUnavailable || undefined,
       trafficProvider: provider?.type ?? null,
+      ...(provider ? this.healthFields(provider, trafficStatus) : {}),
     }
   }
 
@@ -862,43 +936,30 @@ export class ProjectOverviewService {
 
     // Reuse the per-bucket fetchers; aggregate across buckets to a single source list.
     const gran: BucketGranularity = 'daily'
-    let rows: { source: string; value: number }[] = []
-
-    try {
+    const res = await this.callProvider(provider.connectionId, async () => {
       if (provider.type === 'google_analytics') {
-        const token = await this.gaOAuthService.ensureFreshToken(provider.connectionId)
-        const propertyId = await this.gaOAuthService.getPropertyId(provider.connectionId)
-        const all = await new GoogleAnalyticsDataClient(token, provider.connectionId).fetchSourcesByBucket(
-          propertyId,
-          dateFrom,
-          dateTo,
-          gran,
-        )
-        rows = all.map(r => ({ source: r.source, value: r.value }))
-      } else {
-        const ph = await getPosthogCredentials(provider.connectionId, this.posthogCredentialsService)
-        if (ph) {
-          // 'visitors' + the user's tz. The tz used to be omitted
-          // (defaulted to UTC) while the CHART bucketed in the
-          // user's tz — so the panel and chart could disagree on
-          // which events belong to "today" and their totals never
-          // reconciled near midnight-adjacent hours.
-          const all = await fetchPosthogSourcesByBucket(
-            new PosthogApiClient(ph),
-            dateFrom,
-            dateTo,
-            gran,
-            this.logger,
-            tz,
-            'visitors',
-          )
-          rows = all.map(r => ({ source: r.source, value: r.value }))
-        }
+        const { client, propertyId } = await this.gaClientFor(provider.connectionId)
+        return client.fetchSourcesByBucket(propertyId, dateFrom, dateTo, gran)
       }
-    } catch (err) {
-      this.logger.warn(`fetchSources provider error: ${String(err)}`)
-      return { sources: [], provider: provider.type }
+      // 'visitors' + the user's tz. The tz used to be omitted
+      // (defaulted to UTC) while the CHART bucketed in the
+      // user's tz — so the panel and chart could disagree on
+      // which events belong to "today" and their totals never
+      // reconciled near midnight-adjacent hours.
+      return fetchPosthogSourcesByBucket(
+        await this.requirePosthog(provider.connectionId),
+        dateFrom,
+        dateTo,
+        gran,
+        this.logger,
+        tz,
+        'visitors',
+      )
+    })
+    if (!res.ok) {
+      return { sources: [], provider: provider.type, ...this.healthFields(provider, res.status) }
     }
+    const rows = res.value.map(r => ({ source: r.source, value: r.value }))
 
     // Group + normalise.
     //
@@ -938,7 +999,7 @@ export class ProjectOverviewService {
       .sort((a, b) => b.visitors - a.visitors)
       .slice(0, limit)
 
-    return { sources: sorted, provider: provider.type }
+    return { sources: sorted, provider: provider.type, ...this.healthFields(provider, 'ok') }
   }
 
   /**
@@ -965,32 +1026,36 @@ export class ProjectOverviewService {
 
     // GA is deliberately unsupported in this pass — frontend renders a
     // dedicated "requires PostHog" empty state instead of a generic one so
-    // the user understands why the tab is empty.
+    // the user understands why the tab is empty. Not queried → no
+    // `providerStatus`.
     if (provider.type === 'google_analytics') {
-      return { users: [], provider: 'google_analytics' }
+      return { users: [], provider: 'google_analytics', ...this.healthFields(provider, null) }
     }
 
-    try {
-      const ph = await getPosthogCredentials(provider.connectionId, this.posthogCredentialsService)
-      if (!ph) return { users: [], provider: 'posthog' }
-
-      const rows = await fetchPosthogUsersList(new PosthogApiClient(ph), dateFrom, dateTo, limit, this.logger)
-      const users: OverviewUser[] = rows.map(r => {
-        const n = normalizeSource(r.source)
-        return {
-          pseudoId: r.pseudoId,
-          source: n.key,
-          label: n.label,
-          color: n.color,
-          sessionSec: r.sessionSec,
-          lastSeen: r.lastSeen,
-        }
-      })
-      return { users, provider: 'posthog' }
-    } catch (err) {
-      this.logger.warn(`fetchUsers PostHog error: ${String(err)}`)
-      return { users: [], provider: 'posthog' }
+    const res = await this.callProvider(provider.connectionId, async () =>
+      fetchPosthogUsersList(
+        await this.requirePosthog(provider.connectionId),
+        dateFrom,
+        dateTo,
+        limit,
+        this.logger,
+      ),
+    )
+    if (!res.ok) {
+      return { users: [], provider: 'posthog', ...this.healthFields(provider, res.status) }
     }
+    const users: OverviewUser[] = res.value.map(r => {
+      const n = normalizeSource(r.source)
+      return {
+        pseudoId: r.pseudoId,
+        source: n.key,
+        label: n.label,
+        color: n.color,
+        sessionSec: r.sessionSec,
+        lastSeen: r.lastSeen,
+      }
+    })
+    return { users, provider: 'posthog', ...this.healthFields(provider, 'ok') }
   }
 
   /**
@@ -1015,33 +1080,24 @@ export class ProjectOverviewService {
     const provider = await this.pickTrafficProvider(userId, projectId)
     if (!provider) return { countries: [], provider: null }
 
-    let rows: { countryCode: string; countryName: string; visitors: number }[] = []
-    try {
+    const res = await this.callProvider(provider.connectionId, async () => {
       if (provider.type === 'google_analytics') {
-        const token = await this.gaOAuthService.ensureFreshToken(provider.connectionId)
-        const propertyId = await this.gaOAuthService.getPropertyId(provider.connectionId)
-        rows = await new GoogleAnalyticsDataClient(token, provider.connectionId).fetchCountriesList(
-          propertyId,
-          dateFrom,
-          dateTo,
-          limit,
-        )
-      } else {
-        const ph = await getPosthogCredentials(provider.connectionId, this.posthogCredentialsService)
-        if (!ph) return { countries: [], provider: 'posthog' }
-        rows = await fetchPosthogCountriesList(
-          new PosthogApiClient(ph),
-          dateFrom,
-          dateTo,
-          limit,
-          this.logger,
-          tz,
-        )
+        const { client, propertyId } = await this.gaClientFor(provider.connectionId)
+        return client.fetchCountriesList(propertyId, dateFrom, dateTo, limit)
       }
-    } catch (err) {
-      this.logger.warn(`fetchCountries ${provider.type} error: ${String(err)}`)
-      return { countries: [], provider: provider.type }
+      return fetchPosthogCountriesList(
+        await this.requirePosthog(provider.connectionId),
+        dateFrom,
+        dateTo,
+        limit,
+        this.logger,
+        tz,
+      )
+    })
+    if (!res.ok) {
+      return { countries: [], provider: provider.type, ...this.healthFields(provider, res.status) }
     }
+    const rows = res.value
 
     const totalVisitors = rows.reduce((sum, r) => sum + r.visitors, 0)
     const countries: OverviewCountry[] = rows.map(r => ({
@@ -1050,7 +1106,7 @@ export class ProjectOverviewService {
       visitors: r.visitors,
       share: totalVisitors > 0 ? r.visitors / totalVisitors : 0,
     }))
-    return { countries, provider: provider.type }
+    return { countries, provider: provider.type, ...this.healthFields(provider, 'ok') }
   }
 
   /**
@@ -1074,26 +1130,24 @@ export class ProjectOverviewService {
     const provider = await this.pickTrafficProvider(userId, projectId)
     if (!provider) return { pages: [], provider: null }
 
-    let rows: { path: string; pageviews: number; visitors: number }[] = []
-    try {
+    const res = await this.callProvider(provider.connectionId, async () => {
       if (provider.type === 'google_analytics') {
-        const token = await this.gaOAuthService.ensureFreshToken(provider.connectionId)
-        const propertyId = await this.gaOAuthService.getPropertyId(provider.connectionId)
-        rows = await new GoogleAnalyticsDataClient(token, provider.connectionId).fetchPagesList(
-          propertyId,
-          dateFrom,
-          dateTo,
-          limit,
-        )
-      } else {
-        const ph = await getPosthogCredentials(provider.connectionId, this.posthogCredentialsService)
-        if (!ph) return { pages: [], provider: 'posthog' }
-        rows = await fetchPosthogPagesList(new PosthogApiClient(ph), dateFrom, dateTo, limit, this.logger, tz)
+        const { client, propertyId } = await this.gaClientFor(provider.connectionId)
+        return client.fetchPagesList(propertyId, dateFrom, dateTo, limit)
       }
-    } catch (err) {
-      this.logger.warn(`fetchPages provider error: ${String(err)}`)
-      return { pages: [], provider: provider.type }
+      return fetchPosthogPagesList(
+        await this.requirePosthog(provider.connectionId),
+        dateFrom,
+        dateTo,
+        limit,
+        this.logger,
+        tz,
+      )
+    })
+    if (!res.ok) {
+      return { pages: [], provider: provider.type, ...this.healthFields(provider, res.status) }
     }
+    const rows = res.value
 
     const totalPageviews = rows.reduce((sum, r) => sum + r.pageviews, 0)
     const pages: OverviewPage[] = rows.map(r => ({
@@ -1102,7 +1156,7 @@ export class ProjectOverviewService {
       visitors: r.visitors,
       share: totalPageviews > 0 ? r.pageviews / totalPageviews : 0,
     }))
-    return { pages, provider: provider.type }
+    return { pages, provider: provider.type, ...this.healthFields(provider, 'ok') }
   }
 
   async listConversionEvents(
@@ -1119,13 +1173,11 @@ export class ProjectOverviewService {
     if (conn.type === 'posthog') {
       const ph = await getPosthogCredentials(connectionId, this.posthogCredentialsService)
       if (!ph) return { events: [] }
-      try {
-        const names = await listPosthogEventNames(new PosthogApiClient(ph), this.logger)
-        return { events: names.map(name => ({ name })) }
-      } catch {
-        // Picker degrades to "no events" (the previous behaviour).
-        return { events: [] }
-      }
+      // Picker degrades to "no events" on failure (the previous behaviour).
+      const res = await this.callProvider(connectionId, () =>
+        listPosthogEventNames(new PosthogApiClient(ph), this.logger),
+      )
+      return { events: res.ok ? res.value.map(name => ({ name })) : [] }
     }
 
     // GA event names are a property — we don't enumerate them for now.
