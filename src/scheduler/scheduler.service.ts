@@ -1,6 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { Cron } from '@nestjs/schedule'
-import { SupabaseService } from '../supabase/supabase.service'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { StripeRepository } from '../stripe/stripe.repository'
 import { ViewsRepository } from '../views/views.repository'
@@ -34,7 +33,6 @@ export class SchedulerService {
   constructor(
     private readonly viewsRepository: ViewsRepository,
     private readonly posthogCredentialsService: PosthogCredentialsService,
-    private readonly supabaseService: SupabaseService,
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly stripeRepository: StripeRepository,
     private readonly userTimezone: UserTimezoneService,

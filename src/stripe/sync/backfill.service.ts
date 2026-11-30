@@ -354,19 +354,4 @@ export class StripeBackfillService {
     await this.upsertAccountRow(account)
     this.kickBackfill(account.id)
   }
-
-  /**
-   * Retry a backfill, regardless of current status. Used when the user
-   * clicks "Retry" in the UI — for example after fixing a missing scope on
-   * their Restricted Key, or when an account got stranded in `in_progress`
-   * because the server restarted mid-run.
-   *
-   * Resets `backfill_status` to `'pending'` first so the normal idempotency
-   * checks in `backfillAccount` don't short-circuit, then fires the backfill
-   * in the background.
-   */
-  async retryBackfill(stripeAccountId: string): Promise<void> {
-    await setBackfillStatus(this.stripeRepository, stripeAccountId, 'pending')
-    void this.backfillAccount(stripeAccountId)
-  }
 }

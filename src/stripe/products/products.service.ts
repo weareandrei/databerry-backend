@@ -4,7 +4,6 @@ import {
   stripeCredentialTableForType,
 } from '../../connections/connections.repository'
 import { StripeRepository } from '../stripe.repository'
-import { StripeBackfillService } from '../sync/backfill.service'
 
 export interface StripeProductOption {
   id: string
@@ -36,7 +35,6 @@ export class StripeProductsService {
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly stripeRepository: StripeRepository,
-    private readonly backfillService: StripeBackfillService,
   ) {}
 
   async listProductsForConnection(
@@ -139,15 +137,6 @@ export class StripeProductsService {
       `  ✓ setProductFilter  connection=${connectionId}  products=[${uniqueIds.join(', ') || '<all>'}]`,
     )
     return { selectedProductIds: uniqueIds }
-  }
-
-  async retryBackfill(stripeAccountId: string, userId: string): Promise<{ ok: true }> {
-    const ownsAccount = await this.userOwnsAccount(stripeAccountId, userId)
-    if (!ownsAccount) throw new NotFoundException('Stripe account not found')
-
-    await this.backfillService.retryBackfill(stripeAccountId)
-    this.logger.log(`  ✓ retryBackfill kicked off  account=${stripeAccountId}  user=${userId}`)
-    return { ok: true }
   }
 
   async getAccountStatus(

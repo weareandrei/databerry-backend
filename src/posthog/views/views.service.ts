@@ -207,9 +207,8 @@ export class PosthogViewsService {
    *
    * Bucket alignment: the user passes the SAME mode + range here
    * that the overview chart's primary fetch uses, so the bucket
-   * COUNTS match → the frontend can merge by index. Once we
-   * migrate to the canonical-grid contract (`chart-grid.ts`) this
-   * becomes a proper key-based join.
+   * COUNTS match → the frontend can merge by index (a key-based join
+   * would be sturdier; not built yet).
    */
   async fetchEventChartData(
     connectionId: string,
