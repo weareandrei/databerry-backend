@@ -16,6 +16,7 @@ import {
   safeFetch,
   UnsafeUrlError,
 } from '../../common/safe-outbound-url'
+import { PHC_KEY_MESSAGE, rejectedKeyMessage } from './verify'
 
 /**
  * One-shot project lookup used by the PostHog connection flow.
@@ -73,11 +74,7 @@ export class PosthogConnectionController {
     // (`phc_…`, used by the tracking snippet) right on the project page,
     // but reading data needs a *personal* API key (`phx_…`).
     if (apiKey.startsWith('phc_')) {
-      throw new UnauthorizedException(
-        "That's a PostHog project API key (it starts with phc_). Databerry needs a " +
-          'personal API key instead — it starts with phx_. Create one in PostHog under ' +
-          'your avatar → Settings → Personal API keys.',
-      )
+      throw new UnauthorizedException(PHC_KEY_MESSAGE)
     }
 
     const res = await safeFetch(
@@ -107,12 +104,7 @@ export class PosthogConnectionController {
           isPosthogCloudHost(host) && typeof rawDetail === 'string'
             ? ` PostHog says: "${rawDetail.slice(0, 300)}"`
             : ''
-        throw new UnauthorizedException(
-          "PostHog didn't accept this API key. Two things to check: " +
-            '(1) the key was copied correctly (no extra spaces), and ' +
-            "(2) you picked the right region — if your PostHog account is on EU Cloud, switch the region toggle to EU." +
-            detail,
-        )
+        throw new UnauthorizedException(rejectedKeyMessage(detail))
       }
       throw new BadGatewayException(
         "Couldn't reach PostHog. Give it a moment and try again — " +

@@ -1,8 +1,10 @@
 import {
   BadRequestException,
   Injectable,
+  InternalServerErrorException,
   Logger,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common'
 import { createHash, randomBytes } from 'crypto'
 import { PosthogCredentialsService } from '../posthog/connection/credentials'
@@ -16,6 +18,19 @@ import {
 } from '../common/safe-outbound-url'
 import { OwnershipService } from '../common/ownership.service'
 import { ConnectionsRepository } from './connections.repository'
+import { verifyPosthogProjectAccess } from '../posthog/connection/verify'
+import { VercelApiClient } from '../vercel/vercel-api.client'
+
+/**
+ * A validated type config, ready to write once the base row exists.
+ * `table` is the credential table `insert` writes to (used for rollback).
+ */
+interface PreparedTypeConfig {
+  table: string
+  insert: (connectionId: string) => PromiseLike<{ error: { message: string } | null }>
+  /** Side effects to start only once the connection fully exists. */
+  afterCreate?: () => void
+}
 
 export interface CreateConnectionDto {
   name: string
@@ -81,6 +96,15 @@ export class ConnectionsService {
     // rejected URL can't leave an orphan connection behind.
     await this.assertSafeConfigUrls(dto.type, dto.config)
 
+    // Validate the type config (required fields, live key / server checks)
+    // BEFORE writing anything: a rejected key used to leave a base
+    // `connections` row with no credentials, which still counted towards
+    // plan limits. Nothing below this line runs unless the config is good.
+    const prepared =
+      dto.config || dto.type === 'webhook'
+        ? await this.prepareTypeConfig(dto.type, dto.config ?? {}, userId)
+        : null
+
     // 1. Insert base connection record
     // project_id: null ⇒ "Common" (shared across all projects).
     const { data, error } = await this.connectionsRepository.insert({
@@ -96,14 +120,42 @@ export class ConnectionsService {
       )
       throw new Error(error.message)
     }
+    const connectionId = data.id as string
 
-    // 2. Insert type-specific config table
-    if (dto.config || dto.type === 'webhook') {
-      await this.insertTypeConfig(dto.type, data.id as string, dto.config ?? {}, userId)
+    // 2. Insert the type-specific row. Any failure from here on removes
+    // what was written, so a failed create never leaves a row behind.
+    try {
+      if (prepared) {
+        const { error: typeErr } = await prepared.insert(connectionId)
+        if (typeErr) {
+          this.logger.warn(
+            `createConnection: ${prepared.table} insert failed (connection=${connectionId}): ${typeErr.message}`,
+          )
+          throw new InternalServerErrorException("Couldn't save the connection's settings. Please try again.")
+        }
+      }
+      // Re-fetch with join so webhookId is included in the response
+      const created = await this.getConnectionById(connectionId, userId)
+      prepared?.afterCreate?.()
+      return created
+    } catch (err) {
+      await this.rollbackCreate(connectionId, prepared?.table ?? null)
+      throw err
     }
+  }
 
-    // Re-fetch with join so webhookId is included in the response
-    return this.getConnectionById(data.id as string, userId)
+  /** Best-effort removal of a half-created connection (type row first, then base). */
+  private async rollbackCreate(connectionId: string, table: string | null): Promise<void> {
+    try {
+      if (table) {
+        const { error } = await this.connectionsRepository.deleteTypeRow(table, connectionId)
+        if (error) this.logger.warn(`rollback: ${table} delete failed (connection=${connectionId}): ${error.message}`)
+      }
+      const { error } = await this.connectionsRepository.deleteById(connectionId)
+      if (error) this.logger.warn(`rollback: base delete failed (connection=${connectionId}): ${error.message}`)
+    } catch (err) {
+      this.logger.error(`rollback of connection ${connectionId} threw: ${String(err)}`)
+    }
   }
 
   async updateConnection(connectionId: string, dto: UpdateConnectionDto, userId: string) {
@@ -242,40 +294,50 @@ export class ConnectionsService {
     }
   }
 
-  private async insertTypeConfig(
+  /**
+   * Validate a create request's type-specific config and return how to
+   * write it — without writing anything. Throws a 4xx with a message the
+   * UI can show verbatim when the config is incomplete or rejected by the
+   * provider (bad key, unknown project, unreachable MCP server, …).
+   */
+  private async prepareTypeConfig(
     type: string,
-    connectionId: string,
     config: Record<string, unknown>,
     userId: string,
-  ) {
+  ): Promise<PreparedTypeConfig | null> {
     if (type === 'posthog') {
-      // Encrypt the api_key with the per-user envelope before write.
-      // See `common/crypto/encryption.ts` for the algorithm rationale.
-      const { error } = await this.connectionsRepository.insertPosthog({
-        connection_id: connectionId,
-        api_key: encryptForUser(config.apiKey as string, userId),
-        project_id: config.projectId,
-        host: (config.host as string | undefined) ?? 'https://app.posthog.com',
-      })
-      if (error) {
-        this.logger.warn(
-          `insertTypeConfig (posthog) failed (connection=${connectionId}): ${error.message}`,
-        )
-        throw new Error(error.message)
+      const apiKey = typeof config.apiKey === 'string' ? config.apiKey.trim() : ''
+      const projectId = config.projectId != null ? String(config.projectId).trim() : ''
+      const host = (config.host as string | undefined) ?? 'https://app.posthog.com'
+      if (!apiKey) throw new BadRequestException('A PostHog personal API key is required.')
+      if (!projectId) throw new BadRequestException('Pick the PostHog project to connect.')
+      await verifyPosthogProjectAccess(host, apiKey, projectId)
+      return {
+        table: 'connections_posthog',
+        // Encrypt the api_key with the per-user envelope before write.
+        // See `common/crypto/encryption.ts` for the algorithm rationale.
+        insert: connectionId =>
+          this.connectionsRepository.insertPosthog({
+            connection_id: connectionId,
+            api_key: encryptForUser(apiKey, userId),
+            project_id: projectId,
+            host,
+          }),
       }
-    } else if (type === 'webhook') {
-      const { error } = await this.connectionsRepository.insertWebhook(connectionId)
-      if (error) {
-        this.logger.warn(
-          `insertTypeConfig (webhook) failed (connection=${connectionId}): ${error.message}`,
-        )
-        throw new Error(error.message)
+    }
+
+    if (type === 'webhook') {
+      return {
+        table: 'connections_webhook',
+        insert: connectionId => this.connectionsRepository.insertWebhook(connectionId),
       }
-    } else if (type === 'stripe_manual') {
+    }
+
+    if (type === 'stripe_manual') {
       // Resolve the Stripe account ID first so the row links to stripe_accounts
       // immediately. This also validates the API key (a bad key surfaces here
       // rather than later during backfill, with a cleaner error path).
-      const apiKey = config.apiKey as string | undefined
+      const apiKey = typeof config.apiKey === 'string' ? config.apiKey.trim() : ''
       if (!apiKey) {
         throw new BadRequestException('Stripe API key is required to create this connection.')
       }
@@ -286,8 +348,7 @@ export class ConnectionsService {
       // but with a less actionable message; this short-circuit names
       // the exact gotcha. Valid prefixes per Stripe docs: `sk_*` for
       // standard secret keys, `rk_*` for restricted keys.
-      const trimmed = apiKey.trim()
-      if (trimmed.startsWith('pk_')) {
+      if (apiKey.startsWith('pk_')) {
         this.logger.warn(
           `Stripe Manual connection rejected: publishable key prefix (pk_) detected`,
         )
@@ -297,7 +358,7 @@ export class ConnectionsService {
             'Secret key (`sk_*`). Get one from dashboard.stripe.com → Developers → API keys.',
         )
       }
-      if (trimmed.startsWith('whsec_')) {
+      if (apiKey.startsWith('whsec_')) {
         this.logger.warn(
           `Stripe Manual connection rejected: webhook secret prefix (whsec_) detected`,
         )
@@ -307,7 +368,7 @@ export class ConnectionsService {
             'dashboard.stripe.com → Developers → API keys.',
         )
       }
-      if (!trimmed.startsWith('sk_') && !trimmed.startsWith('rk_')) {
+      if (!apiKey.startsWith('sk_') && !apiKey.startsWith('rk_')) {
         this.logger.warn(
           `Stripe Manual connection rejected: unrecognised key prefix`,
         )
@@ -337,65 +398,66 @@ export class ConnectionsService {
       }
 
       // ORDER MATTERS. The credential row FKs into `stripe_accounts.id`,
-      // so the parent row must exist first — otherwise the insert below
+      // so the parent row must exist first — otherwise the insert
       // explodes with `connections_stripe_manual_stripe_account_id_fkey`.
-      // The upsert is awaited; the backfill itself is kicked AFTER the
-      // credential row is in place so `createStripeApiClientForAccount` can
-      // find credentials when it runs.
+      // The upsert is idempotent and holds no credentials, so doing it
+      // before the connection exists can't leave anything user-visible
+      // behind if a later step fails.
       await this.stripeBackfillService.upsertAccountRow(accountRow)
+      const stripeAccountId = accountRow.id
 
-      // Encrypt the api_key with the per-user envelope. The plaintext
-      // `apiKey` was just used above to validate against /v1/account
-      // and resolve the account row, so we know it's good before
-      // committing the encrypted form.
-      const { error } = await this.connectionsRepository.insertStripeManual({
-        connection_id: connectionId,
-        api_key: encryptForUser(apiKey, userId),
-        stripe_account_id: accountRow.id,
-      })
-      if (error) {
-        this.logger.warn(
-          `insertTypeConfig (stripe_manual) failed (connection=${connectionId}, stripe_account=${accountRow.id}): ${error.message}`,
-        )
-        throw new Error(error.message)
+      return {
+        table: 'connections_stripe_manual',
+        // Encrypt the api_key with the per-user envelope. The plaintext
+        // key was just validated against /v1/account above.
+        insert: connectionId =>
+          this.connectionsRepository.insertStripeManual({
+            connection_id: connectionId,
+            api_key: encryptForUser(apiKey, userId),
+            stripe_account_id: stripeAccountId,
+          }),
+        // Fire-and-forget, once the credential row is in place (the sync
+        // looks credentials up by account). First-time accounts get a full
+        // 90-day backfill; accounts already linked via another connection
+        // get a gap-fill from `last_synced_at` to now — the bare
+        // `kickBackfill` short-circuits in the already-complete case and
+        // was the source of the "I reconnected but my dashboard is still
+        // $0" bug.
+        afterCreate: () => this.stripeBackfillService.kickBackfillOnConnect(stripeAccountId),
       }
+    }
 
-      // Fire-and-forget. First-time accounts get a full 90-day backfill;
-      // accounts already linked via another connection (same
-      // `stripe_account_id`) get a gap-fill from `last_synced_at` to now,
-      // so the dashboard reflects anything that's happened since the
-      // previous sync. The bare `kickBackfill` short-circuits in the
-      // already-complete case and was the source of the "I reconnected
-      // but my dashboard is still $0" bug.
-      this.stripeBackfillService.kickBackfillOnConnect(accountRow.id)
-    } else if (type === 'calendly') {
-      // Credentials are inserted directly by CalendlyService.handleOAuthCallback — no-op here
-    } else if (type === 'vercel') {
-      // Encrypt the api_token with the per-user envelope before write.
-      const { error } = await this.connectionsRepository.insertVercel({
-        connection_id: connectionId,
-        api_token: encryptForUser(config.apiToken as string, userId),
-        project_id: config.projectId,
-        project_name: config.projectName,
-      })
-      if (error) {
-        this.logger.warn(
-          `insertTypeConfig (vercel) failed (connection=${connectionId}): ${error.message}`,
-        )
-        throw new Error(error.message)
+    if (type === 'vercel') {
+      const apiToken = typeof config.apiToken === 'string' ? config.apiToken.trim() : ''
+      if (!apiToken) throw new BadRequestException('A Vercel access token is required.')
+      try {
+        await new VercelApiClient(apiToken).listProjects()
+      } catch (err) {
+        // The client's messages are user-readable; re-throw as 400 (a 401
+        // from our API would read as "your Databerry session expired").
+        if (err instanceof UnauthorizedException) throw new BadRequestException(err.message)
+        throw err
       }
-    } else if (type === 'mcp') {
+      return {
+        table: 'connections_vercel',
+        // Encrypt the api_token with the per-user envelope before write.
+        insert: connectionId =>
+          this.connectionsRepository.insertVercel({
+            connection_id: connectionId,
+            api_token: encryptForUser(apiToken, userId),
+            project_id: config.projectId,
+            project_name: config.projectName,
+          }),
+      }
+    }
+
+    if (type === 'mcp') {
       // MCP connections are generic: name + URL + (none / bearer /
       // custom-header) auth + optional extra headers. We validate
       // against the live server BEFORE persisting so users get an
       // immediate "this works" / "this doesn't work because X" rather
       // than a silent half-broken connection. Validation runs MCP's
       // `initialize` + `tools/list` handshake — see `mcp/mcp-validate.ts`.
-      //
-      // On validation failure: log the original error for ops + throw
-      // a 400 with a user-readable message. On success: encrypt the
-      // credential material with the per-user envelope (same as every
-      // other credential table here) and insert.
       const serverUrl = (config.serverUrl as string | undefined)?.trim()
       const authType = config.authType as 'none' | 'bearer' | 'custom_header' | undefined
       const authCredential = (config.authCredential as string | undefined) ?? null
@@ -443,25 +505,29 @@ export class ConnectionsService {
         throw new BadRequestException(message)
       }
 
-      const { error } = await this.connectionsRepository.insertMcp({
-        connection_id: connectionId,
-        server_url: serverUrl,
-        auth_type: authType,
-        auth_credential:
-          authCredential != null ? encryptForUser(authCredential, userId) : null,
-        auth_header_name: authHeaderName,
-        extra_headers:
-          extraHeaders != null
-            ? encryptForUser(JSON.stringify(extraHeaders), userId)
-            : null,
-      })
-      if (error) {
-        this.logger.warn(
-          `insertTypeConfig (mcp) failed (connection=${connectionId}): ${error.message}`,
-        )
-        throw new Error(error.message)
+      // Encrypt the credential material with the per-user envelope (same
+      // as every other credential table here).
+      return {
+        table: 'connections_mcp',
+        insert: connectionId =>
+          this.connectionsRepository.insertMcp({
+            connection_id: connectionId,
+            server_url: serverUrl,
+            auth_type: authType,
+            auth_credential:
+              authCredential != null ? encryptForUser(authCredential, userId) : null,
+            auth_header_name: authHeaderName,
+            extra_headers:
+              extraHeaders != null
+                ? encryptForUser(JSON.stringify(extraHeaders), userId)
+                : null,
+          }),
       }
     }
+
+    // calendly / google_analytics / sentry / stripe: credentials are
+    // written by their OAuth callbacks, not here — nothing to prepare.
+    return null
   }
 
   private toCamel(row: Record<string, unknown>) {

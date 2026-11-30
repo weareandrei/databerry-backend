@@ -98,6 +98,11 @@ export class ConnectionsRepository {
       .eq('id', connectionId)
   }
 
+  /** Delete a connection's row in one of the per-type credential tables. */
+  deleteTypeRow(table: string, connectionId: string) {
+    return this.supabaseService.getClient().from(table).delete().eq('connection_id', connectionId)
+  }
+
   findIdByConnectionAndUser(connectionId: string, userId: string) {
     return this.supabaseService
       .getClient()
