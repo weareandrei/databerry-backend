@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { createHash, randomBytes } from 'crypto'
 import { ConnectionsRepository } from '../../connections/connections.repository'
 import { ConnectionHealthService } from '../../connections/connection-health.service'
@@ -21,12 +21,27 @@ import {
 } from '../../common/crypto/encryption'
 import { fmtFailure } from '../../common/log-helpers'
 import { CalendlyRepository } from './calendly.repository'
+import { isRejectedGrantStatus, SingleFlight } from '../../common/single-flight'
 import { CalendlyApiClient } from '../calendly-api.client'
 import { CalendlyOAuthClient, CalendlyOAuthHttpError } from '../calendly-oauth.client'
+
+interface StoredTokens {
+  userId: string
+  accessToken: string
+  refreshToken: string
+  expiresAt: Date
+}
+
+/** Access token still good for more than 5 minutes. */
+function isFresh(expiresAt: Date): boolean {
+  return expiresAt.getTime() > Date.now() + 5 * 60 * 1000
+}
 
 @Injectable()
 export class CalendlyOAuthService {
   private readonly logger = new Logger(CalendlyOAuthService.name)
+  /** One refresh per connection at a time (see `ensureFreshToken`). */
+  private readonly refreshes = new SingleFlight<string>()
 
   readonly clientId = process.env.CALENDLY_CLIENT_ID!
   readonly clientSecret = process.env.CALENDLY_CLIENT_SECRET!
@@ -195,7 +210,51 @@ export class CalendlyOAuthService {
     }
   }
 
-  async ensureFreshToken(connectionId: string): Promise<string> {
+  /**
+   * A valid access token for the connection, refreshing it when it's
+   * within 5 minutes of expiry.
+   *
+   * Calendly rotates the refresh token on every refresh, so:
+   *   - concurrent callers in this process share ONE refresh (single
+   *     flight) — a second refresh would present the already-consumed
+   *     token and fail as if access had been revoked;
+   *   - when Calendly rejects the grant, the row is re-read once: if
+   *     another instance rotated the token meanwhile we use (or refresh
+   *     with) the new one instead of declaring "needs reauth";
+   *   - the rotated token MUST be stored — if that write fails we throw
+   *     (the old refresh token is already dead).
+   */
+  ensureFreshToken(connectionId: string): Promise<string> {
+    return this.refreshes.run(connectionId, () => this.freshToken(connectionId))
+  }
+
+  private async freshToken(connectionId: string): Promise<string> {
+    const creds = await this.readCredentials(connectionId)
+    if (isFresh(creds.expiresAt)) return creds.accessToken
+
+    try {
+      return await this.refresh(connectionId, creds)
+    } catch (err) {
+      if (!(err instanceof CalendlyOAuthHttpError) || !isRejectedGrantStatus(err.status)) {
+        throw await this.refreshError(connectionId, err)
+      }
+      const latest = await this.readCredentials(connectionId)
+      if (latest.refreshToken === creds.refreshToken) throw await this.refreshError(connectionId, err)
+      this.logger.log(`Calendly refresh token for ${connectionId} was rotated elsewhere — using the new one`)
+      if (isFresh(latest.expiresAt)) {
+        await this.health.markOk(connectionId)
+        return latest.accessToken
+      }
+      try {
+        return await this.refresh(connectionId, latest)
+      } catch (retryErr) {
+        throw await this.refreshError(connectionId, retryErr)
+      }
+    }
+  }
+
+  /** Decrypted credentials for the connection (404 when missing). */
+  private async readCredentials(connectionId: string): Promise<StoredTokens> {
     // Pull `user_id` alongside the credentials — needed to derive the
     // per-user decryption key. See GA `ensureFreshToken` for the same
     // pattern.
@@ -224,76 +283,88 @@ export class CalendlyOAuthService {
     // Decrypt with plaintext fallback for pre-migration rows.
     const accessTokenRaw = data.access_token as string
     const refreshTokenRaw = data.refresh_token as string
-    const accessToken = isEncrypted(accessTokenRaw)
-      ? decryptForUser(accessTokenRaw, userId)
-      : accessTokenRaw
-    const refreshToken = isEncrypted(refreshTokenRaw)
-      ? decryptForUser(refreshTokenRaw, userId)
-      : refreshTokenRaw
-
-    const expiresAt = new Date(data.expires_at as string)
-    const bufferTime = new Date(Date.now() + 5 * 60 * 1000)
-
-    if (expiresAt > bufferTime) {
-      return accessToken
+    return {
+      userId,
+      accessToken: isEncrypted(accessTokenRaw) ? decryptForUser(accessTokenRaw, userId) : accessTokenRaw,
+      refreshToken: isEncrypted(refreshTokenRaw)
+        ? decryptForUser(refreshTokenRaw, userId)
+        : refreshTokenRaw,
+      expiresAt: new Date(data.expires_at as string),
     }
+  }
 
+  /** Refresh with `creds.refreshToken` and store the rotated pair. Throws the raw client error. */
+  private async refresh(connectionId: string, creds: StoredTokens): Promise<string> {
     this.logger.log(`Refreshing Calendly token for connection ${connectionId}`)
-
-    let tokens: { access_token: string; refresh_token: string; expires_in: number }
-    try {
-      tokens = await new CalendlyOAuthClient(this.clientId, this.clientSecret).refreshAccessToken(
-        refreshToken,
-      )
-    } catch (err) {
-      if (err instanceof CalendlyOAuthHttpError) {
-        const detail = err.body
-        if (err.status >= 500) {
-          this.logger.warn(
-            `Calendly refresh upstream error (${err.status}) for ${connectionId}: ${detail.slice(0, 200)}`,
-          )
-          throw await this.refreshFailed(
-            connectionId,
-            new IntegrationUpstreamException(
-              'calendly',
-              connectionId,
-              `Calendly token endpoint returned ${err.status}`,
-            ),
-          )
-        }
-        this.logger.warn(
-          `Calendly refresh failed for connection ${connectionId} (${err.status}): ${detail.slice(0, 200)}`,
-        )
-        throw await this.refreshFailed(
-          connectionId,
-          new IntegrationReauthRequiredException('calendly', connectionId),
-        )
-      }
-      this.logger.warn(`Calendly refresh network error for ${connectionId}: ${String(err)}`)
-      throw await this.refreshFailed(
-        connectionId,
-        new IntegrationUpstreamException(
-          'calendly',
-          connectionId,
-          'Could not reach Calendly token endpoint',
-        ),
-      )
-    }
-
+    const tokens = await new CalendlyOAuthClient(this.clientId, this.clientSecret).refreshAccessToken(
+      creds.refreshToken,
+    )
     const newExpiresAt = new Date(Date.now() + tokens.expires_in * 1000).toISOString()
 
     // Calendly *rotates* refresh tokens on each successful refresh, so we
     // must persist the new one — unlike Google, which reuses the original.
-    // Re-encrypt both with the per-user envelope. `userId` is in scope
-    // from the join above.
-    await this.calendlyRepository.updateTokens(connectionId, {
-      access_token: encryptForUser(tokens.access_token, userId),
-      refresh_token: encryptForUser(tokens.refresh_token, userId),
+    // Re-encrypt both with the per-user envelope.
+    const row = {
+      access_token: encryptForUser(tokens.access_token, creds.userId),
+      refresh_token: encryptForUser(tokens.refresh_token, creds.userId),
       expires_at: newExpiresAt,
-    })
+    }
+    let { error } = await this.calendlyRepository.updateTokens(connectionId, row)
+    if (error) ({ error } = await this.calendlyRepository.updateTokens(connectionId, row))
+    if (error) {
+      this.logger.error(
+        `Calendly: ROTATED REFRESH TOKEN NOT STORED for connection ${connectionId} — the old one is ` +
+          `already consumed, so the user will have to reconnect: ${error.message}`,
+      )
+      throw new IntegrationUpstreamException(
+        'calendly',
+        connectionId,
+        "Couldn't save the refreshed Calendly credentials",
+      )
+    }
 
     await this.health.markOk(connectionId)
     return tokens.access_token
+  }
+
+  /**
+   * Map a refresh failure to the exception callers get (5xx / network →
+   * upstream, other HTTP failures → needs reauth) and record it on health.
+   */
+  private async refreshError(connectionId: string, err: unknown): Promise<Error> {
+    if (err instanceof HttpException) return this.refreshFailed(connectionId, err)
+    if (err instanceof CalendlyOAuthHttpError) {
+      const detail = err.body
+      if (err.status >= 500) {
+        this.logger.warn(
+          `Calendly refresh upstream error (${err.status}) for ${connectionId}: ${detail.slice(0, 200)}`,
+        )
+        return this.refreshFailed(
+          connectionId,
+          new IntegrationUpstreamException(
+            'calendly',
+            connectionId,
+            `Calendly token endpoint returned ${err.status}`,
+          ),
+        )
+      }
+      this.logger.warn(
+        `Calendly refresh failed for connection ${connectionId} (${err.status}): ${detail.slice(0, 200)}`,
+      )
+      return this.refreshFailed(
+        connectionId,
+        new IntegrationReauthRequiredException('calendly', connectionId),
+      )
+    }
+    this.logger.warn(`Calendly refresh network error for ${connectionId}: ${String(err)}`)
+    return this.refreshFailed(
+      connectionId,
+      new IntegrationUpstreamException(
+        'calendly',
+        connectionId,
+        'Could not reach Calendly token endpoint',
+      ),
+    )
   }
 
   /** Record a failed refresh on the connection's health; returns `err` to throw. */

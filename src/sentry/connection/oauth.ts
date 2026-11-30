@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { randomBytes } from 'crypto'
 import { ConnectionsRepository } from '../../connections/connections.repository'
 import { ConnectionHealthService } from '../../connections/connection-health.service'
@@ -25,7 +25,21 @@ import {
   fmtUpstreamFailure,
 } from '../../common/log-helpers'
 import { SentryRepository } from './sentry.repository'
+import { isRejectedGrantStatus, SingleFlight } from '../../common/single-flight'
 import { SentryOAuthClient, SentryOAuthHttpError } from '../sentry-oauth.client'
+
+interface StoredTokens {
+  userId: string
+  accessToken: string
+  refreshToken: string
+  expiresAt: Date
+  installationId: string
+}
+
+/** Access token still good for more than 5 minutes. */
+function isFresh(expiresAt: Date): boolean {
+  return expiresAt.getTime() > Date.now() + 5 * 60 * 1000
+}
 
 /**
  * Sentry's OAuth flow is shaped a bit differently from Calendly /
@@ -55,6 +69,8 @@ import { SentryOAuthClient, SentryOAuthHttpError } from '../sentry-oauth.client'
 @Injectable()
 export class SentryOAuthService {
   private readonly logger = new Logger(SentryOAuthService.name)
+  /** One refresh per connection at a time (see `ensureFreshToken`). */
+  private readonly refreshes = new SingleFlight<string>()
 
   readonly clientId = process.env.SENTRY_CLIENT_ID!
   readonly clientSecret = process.env.SENTRY_CLIENT_SECRET!
@@ -275,9 +291,42 @@ export class SentryOAuthService {
 
   /**
    * Returns a fresh access token, refreshing in-place when the cached
-   * one is within 5 minutes of expiry. Mirrors Calendly's pattern.
+   * one is within 5 minutes of expiry. Sentry rotates the refresh token
+   * on every refresh, so — exactly like Calendly — refreshes are single-
+   * flight per connection, a rejected grant triggers one re-read (another
+   * instance may have rotated it), and a failed write of the rotated
+   * token throws.
    */
-  async ensureFreshToken(connectionId: string): Promise<string> {
+  ensureFreshToken(connectionId: string): Promise<string> {
+    return this.refreshes.run(connectionId, () => this.freshToken(connectionId))
+  }
+
+  private async freshToken(connectionId: string): Promise<string> {
+    const creds = await this.readCredentials(connectionId)
+    if (isFresh(creds.expiresAt)) return creds.accessToken
+
+    try {
+      return await this.refresh(connectionId, creds)
+    } catch (err) {
+      if (!(err instanceof SentryOAuthHttpError) || !isRejectedGrantStatus(err.status)) {
+        throw await this.refreshError(connectionId, err)
+      }
+      const latest = await this.readCredentials(connectionId)
+      if (latest.refreshToken === creds.refreshToken) throw await this.refreshError(connectionId, err)
+      this.logger.log(`Sentry refresh token for ${connectionId} was rotated elsewhere — using the new one`)
+      if (isFresh(latest.expiresAt)) {
+        await this.health.markOk(connectionId)
+        return latest.accessToken
+      }
+      try {
+        return await this.refresh(connectionId, latest)
+      } catch (retryErr) {
+        throw await this.refreshError(connectionId, retryErr)
+      }
+    }
+  }
+
+  private async readCredentials(connectionId: string): Promise<StoredTokens> {
     const { data, error } = await this.sentryRepository.findWithUserJoin(connectionId)
 
     if (error) {
@@ -301,89 +350,92 @@ export class SentryOAuthService {
 
     const accessTokenRaw = data.access_token as string
     const refreshTokenRaw = data.refresh_token as string
-    const accessToken = isEncrypted(accessTokenRaw)
-      ? decryptForUser(accessTokenRaw, userId)
-      : accessTokenRaw
-    const refreshToken = isEncrypted(refreshTokenRaw)
-      ? decryptForUser(refreshTokenRaw, userId)
-      : refreshTokenRaw
-
-    const expiresAt = new Date(data.expires_at as string)
-    const bufferTime = new Date(Date.now() + 5 * 60 * 1000)
-
-    if (expiresAt > bufferTime) {
-      return accessToken
+    return {
+      userId,
+      accessToken: isEncrypted(accessTokenRaw) ? decryptForUser(accessTokenRaw, userId) : accessTokenRaw,
+      refreshToken: isEncrypted(refreshTokenRaw)
+        ? decryptForUser(refreshTokenRaw, userId)
+        : refreshTokenRaw,
+      expiresAt: new Date(data.expires_at as string),
+      installationId: data.installation_id as string,
     }
+  }
 
+  /** Refresh with `creds.refreshToken` and store the rotated pair. Throws the raw client error. */
+  private async refresh(connectionId: string, creds: StoredTokens): Promise<string> {
     this.logger.log(`Refreshing Sentry token for connection ${connectionId}`)
-
-    const installationId = data.installation_id as string
-    let tokens: {
-      token: string
-      refreshToken: string
-      expires_at?: string
-      expiresAt?: string
-    }
-    try {
-      tokens = await new SentryOAuthClient(this.clientId, this.clientSecret).refreshAccessToken(
-        installationId,
-        refreshToken,
-      )
-    } catch (err) {
-      if (err instanceof SentryOAuthHttpError) {
-        const detail = err.body
-        if (err.status >= 500) {
-          this.logger.warn(
-            `Sentry refresh upstream error (${err.status}) for ${connectionId}: ${detail.slice(0, 200)}`,
-          )
-          throw await this.refreshFailed(
-            connectionId,
-            new IntegrationUpstreamException(
-              'sentry',
-              connectionId,
-              `Sentry token endpoint returned ${err.status}`,
-            ),
-          )
-        }
-        this.logger.warn(
-          `Sentry refresh failed for connection ${connectionId} (${err.status}): ${detail.slice(0, 200)}`,
-        )
-        throw await this.refreshFailed(
-          connectionId,
-          new IntegrationReauthRequiredException('sentry', connectionId),
-        )
-      }
-      this.logger.warn(`Sentry refresh network error for ${connectionId}: ${String(err)}`)
-      throw await this.refreshFailed(
-        connectionId,
-        new IntegrationUpstreamException(
-          'sentry',
-          connectionId,
-          'Could not reach Sentry token endpoint',
-        ),
-      )
-    }
+    const tokens = await new SentryOAuthClient(this.clientId, this.clientSecret).refreshAccessToken(
+      creds.installationId,
+      creds.refreshToken,
+    )
     const newExpiresAt = tokens.expires_at ?? tokens.expiresAt
     if (!newExpiresAt) {
-      throw await this.refreshFailed(
+      throw new IntegrationUpstreamException(
+        'sentry',
         connectionId,
-        new IntegrationUpstreamException(
-          'sentry',
-          connectionId,
-          'Sentry refresh response missing expires_at',
-        ),
+        'Sentry refresh response missing expires_at',
       )
     }
 
     // Re-encrypt — Sentry rotates the refresh token on every refresh.
-    await this.sentryRepository.updateTokens(connectionId, {
-      access_token: encryptForUser(tokens.token, userId),
-      refresh_token: encryptForUser(tokens.refreshToken, userId),
+    const row = {
+      access_token: encryptForUser(tokens.token, creds.userId),
+      refresh_token: encryptForUser(tokens.refreshToken, creds.userId),
       expires_at: newExpiresAt,
-    })
+    }
+    let { error } = await this.sentryRepository.updateTokens(connectionId, row)
+    if (error) ({ error } = await this.sentryRepository.updateTokens(connectionId, row))
+    if (error) {
+      this.logger.error(
+        `Sentry: ROTATED REFRESH TOKEN NOT STORED for connection ${connectionId} — the old one is ` +
+          `already consumed, so the user will have to reconnect: ${error.message}`,
+      )
+      throw new IntegrationUpstreamException(
+        'sentry',
+        connectionId,
+        "Couldn't save the refreshed Sentry credentials",
+      )
+    }
 
     await this.health.markOk(connectionId)
     return tokens.token
+  }
+
+  /** Map a refresh failure to the exception callers get, and record it on health. */
+  private async refreshError(connectionId: string, err: unknown): Promise<Error> {
+    if (err instanceof HttpException) return this.refreshFailed(connectionId, err)
+    if (err instanceof SentryOAuthHttpError) {
+      const detail = err.body
+      if (err.status >= 500) {
+        this.logger.warn(
+          `Sentry refresh upstream error (${err.status}) for ${connectionId}: ${detail.slice(0, 200)}`,
+        )
+        return this.refreshFailed(
+          connectionId,
+          new IntegrationUpstreamException(
+            'sentry',
+            connectionId,
+            `Sentry token endpoint returned ${err.status}`,
+          ),
+        )
+      }
+      this.logger.warn(
+        `Sentry refresh failed for connection ${connectionId} (${err.status}): ${detail.slice(0, 200)}`,
+      )
+      return this.refreshFailed(
+        connectionId,
+        new IntegrationReauthRequiredException('sentry', connectionId),
+      )
+    }
+    this.logger.warn(`Sentry refresh network error for ${connectionId}: ${String(err)}`)
+    return this.refreshFailed(
+      connectionId,
+      new IntegrationUpstreamException(
+        'sentry',
+        connectionId,
+        'Could not reach Sentry token endpoint',
+      ),
+    )
   }
 
   /** Record a failed refresh on the connection's health; returns `err` to throw. */

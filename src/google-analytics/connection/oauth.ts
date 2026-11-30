@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { randomBytes } from 'crypto'
 import { ConnectionsRepository } from '../../connections/connections.repository'
 import { ConnectionHealthService } from '../../connections/connection-health.service'
@@ -27,6 +27,7 @@ import {
   type LogContext,
 } from '../../common/log-helpers'
 import { GoogleAnalyticsRepository } from './google-analytics.repository'
+import { isRejectedGrantStatus, SingleFlight } from '../../common/single-flight'
 import {
   GoogleAnalyticsAdminClient,
   type GAProperty,
@@ -37,9 +38,23 @@ export type { GAProperty }
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 
+interface StoredTokens {
+  userId: string
+  accessToken: string
+  refreshToken: string
+  expiresAt: Date
+}
+
+/** Access token still good for more than 5 minutes. */
+function isFresh(expiresAt: Date): boolean {
+  return expiresAt.getTime() > Date.now() + 5 * 60 * 1000
+}
+
 @Injectable()
 export class GoogleAnalyticsOAuthService {
   private readonly logger = new Logger(GoogleAnalyticsOAuthService.name)
+  /** One refresh per connection at a time (see `ensureFreshToken`). */
+  private readonly refreshes = new SingleFlight<string>()
 
   readonly clientId = process.env.GA_CLIENT_ID!
   readonly clientSecret = process.env.GA_CLIENT_SECRET!
@@ -253,7 +268,47 @@ export class GoogleAnalyticsOAuthService {
     }
   }
 
-  async ensureFreshToken(connectionId: string): Promise<string> {
+  /**
+   * A valid access token for the connection, refreshed when it's within
+   * 5 minutes of expiry. Concurrent callers share one refresh (single
+   * flight). Google doesn't rotate refresh tokens, but a reconnect-in-
+   * place does replace it — so on a rejected grant the row is re-read
+   * once and the newer token used before declaring "needs reauth".
+   */
+  ensureFreshToken(connectionId: string): Promise<string> {
+    return this.refreshes.run(connectionId, () => this.freshToken(connectionId))
+  }
+
+  private async freshToken(connectionId: string): Promise<string> {
+    const creds = await this.readCredentials(connectionId)
+    if (isFresh(creds.expiresAt)) {
+      const minsLeft = Math.round((creds.expiresAt.getTime() - Date.now()) / 60_000)
+      this.logger.log(`GA token still fresh for ${connectionId} (${minsLeft}m left, no refresh)`)
+      return creds.accessToken
+    }
+
+    try {
+      return await this.refresh(connectionId, creds)
+    } catch (err) {
+      if (!(err instanceof GoogleOAuthHttpError) || !isRejectedGrantStatus(err.status)) {
+        throw await this.refreshError(connectionId, err)
+      }
+      const latest = await this.readCredentials(connectionId)
+      if (latest.refreshToken === creds.refreshToken) throw await this.refreshError(connectionId, err)
+      this.logger.log(`GA refresh token for ${connectionId} changed meanwhile — using the new one`)
+      if (isFresh(latest.expiresAt)) {
+        await this.health.markOk(connectionId)
+        return latest.accessToken
+      }
+      try {
+        return await this.refresh(connectionId, latest)
+      } catch (retryErr) {
+        throw await this.refreshError(connectionId, retryErr)
+      }
+    }
+  }
+
+  private async readCredentials(connectionId: string): Promise<StoredTokens> {
     // Pull the parent connection's `user_id` alongside the credentials
     // — the per-user encryption envelope needs the UUID to derive the
     // decryption key. The `connections!inner(user_id)` syntax is
@@ -292,83 +347,84 @@ export class GoogleAnalyticsOAuthService {
     }
 
     // Decrypt-on-read with a plaintext fallback for rows that pre-date
-    // the encryption migration. The migration script flips every row
-    // to `v1:` afterwards; once we're confident no plaintext rows
-    // remain, this fallback can be removed in a follow-up.
+    // the encryption migration.
     const accessTokenRaw = data.access_token as string
     const refreshTokenRaw = data.refresh_token as string
-    const accessToken = isEncrypted(accessTokenRaw)
-      ? decryptForUser(accessTokenRaw, userId)
-      : accessTokenRaw
-    const refreshToken = isEncrypted(refreshTokenRaw)
-      ? decryptForUser(refreshTokenRaw, userId)
-      : refreshTokenRaw
-
-    const expiry = new Date(data.token_expiry as string)
-    const buffer = new Date(Date.now() + 5 * 60 * 1000)
-
-    if (expiry > buffer) {
-      const minsLeft = Math.round((expiry.getTime() - Date.now()) / 60_000)
-      this.logger.log(`GA token still fresh for ${connectionId} (${minsLeft}m left, no refresh)`)
-      return accessToken
+    return {
+      userId,
+      accessToken: isEncrypted(accessTokenRaw) ? decryptForUser(accessTokenRaw, userId) : accessTokenRaw,
+      refreshToken: isEncrypted(refreshTokenRaw)
+        ? decryptForUser(refreshTokenRaw, userId)
+        : refreshTokenRaw,
+      expiresAt: new Date(data.token_expiry as string),
     }
+  }
 
+  /** Refresh with `creds.refreshToken` and store the new access token. Throws the raw client error. */
+  private async refresh(connectionId: string, creds: StoredTokens): Promise<string> {
     this.logger.log(`Refreshing GA token for connection ${connectionId}`)
-    let tokens: { access_token: string; expires_in: number }
-    try {
-      tokens = await new GoogleOAuthClient(this.clientId, this.clientSecret).refreshAccessToken(
-        refreshToken,
-      )
-    } catch (err) {
-      if (err instanceof GoogleOAuthHttpError) {
-        const detail = err.body
-        if (err.status >= 500) {
-          this.logger.warn(
-            `GA refresh upstream error (${err.status}) for ${connectionId}: ${detail.slice(0, 200)}`,
-          )
-          throw await this.refreshFailed(
-            connectionId,
-            new IntegrationUpstreamException(
-              'google_analytics',
-              connectionId,
-              `Google token endpoint returned ${err.status}`,
-            ),
-          )
-        }
-        this.logger.warn(
-          `GA refresh failed for connection ${connectionId} (${err.status}): ${detail.slice(0, 200)}`,
-        )
-        throw await this.refreshFailed(
-          connectionId,
-          new IntegrationReauthRequiredException('google_analytics', connectionId),
-        )
-      }
-      this.logger.warn(`GA refresh network error for ${connectionId}: ${String(err)}`)
-      throw await this.refreshFailed(
-        connectionId,
-        new IntegrationUpstreamException(
-          'google_analytics',
-          connectionId,
-          'Could not reach Google token endpoint',
-        ),
-      )
-    }
+    const tokens = await new GoogleOAuthClient(this.clientId, this.clientSecret).refreshAccessToken(
+      creds.refreshToken,
+    )
     const newExpiry = new Date(Date.now() + tokens.expires_in * 1000).toISOString()
 
-    // Re-encrypt the rotated access_token before write — Google's
-    // refresh response only returns a new access_token (refresh_token
-    // is re-used), so we only update the one column. `userId` is
-    // already in scope from the join above.
-    await this.gaRepository.updateTokens(connectionId, {
-      access_token: encryptForUser(tokens.access_token, userId),
+    // Re-encrypt the new access_token before write — Google's refresh
+    // response only returns a new access_token (the refresh_token is
+    // re-used), so we only update the one column. A failed write is not
+    // fatal here (the refresh token is still valid; the next call just
+    // refreshes again), but it's logged loudly.
+    const { error } = await this.gaRepository.updateTokens(connectionId, {
+      access_token: encryptForUser(tokens.access_token, creds.userId),
       token_expiry: newExpiry,
     })
+    if (error) {
+      this.logger.error(
+        `GA: refreshed access token NOT stored for ${connectionId} (will refresh again next call): ${error.message}`,
+      )
+    }
 
     this.logger.log(
       `✓ Refreshed GA token for ${connectionId} (expires_in=${tokens.expires_in}s, new_expiry=${newExpiry})`,
     )
     await this.health.markOk(connectionId)
     return tokens.access_token
+  }
+
+  /** Map a refresh failure to the exception callers get, and record it on health. */
+  private async refreshError(connectionId: string, err: unknown): Promise<Error> {
+    if (err instanceof HttpException) return this.refreshFailed(connectionId, err)
+    if (err instanceof GoogleOAuthHttpError) {
+      const detail = err.body
+      if (err.status >= 500) {
+        this.logger.warn(
+          `GA refresh upstream error (${err.status}) for ${connectionId}: ${detail.slice(0, 200)}`,
+        )
+        return this.refreshFailed(
+          connectionId,
+          new IntegrationUpstreamException(
+            'google_analytics',
+            connectionId,
+            `Google token endpoint returned ${err.status}`,
+          ),
+        )
+      }
+      this.logger.warn(
+        `GA refresh failed for connection ${connectionId} (${err.status}): ${detail.slice(0, 200)}`,
+      )
+      return this.refreshFailed(
+        connectionId,
+        new IntegrationReauthRequiredException('google_analytics', connectionId),
+      )
+    }
+    this.logger.warn(`GA refresh network error for ${connectionId}: ${String(err)}`)
+    return this.refreshFailed(
+      connectionId,
+      new IntegrationUpstreamException(
+        'google_analytics',
+        connectionId,
+        'Could not reach Google token endpoint',
+      ),
+    )
   }
 
   /** Record a failed refresh on the connection's health; returns `err` to throw. */
