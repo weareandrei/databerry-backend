@@ -1,3 +1,5 @@
+import { POSTHOG_CLOUD_HOSTS, safeFetch } from '../common/safe-outbound-url'
+
 export interface PosthogClientCredentials {
   apiKey: string
   projectId: string
@@ -37,8 +39,10 @@ export class PosthogApiError extends Error {
     readonly status: number,
     readonly body: unknown,
   ) {
-    const detail = typeof body === 'string' ? body : JSON.stringify(body)
-    super(`PostHog API error ${status}: ${detail}`)
+    // Trimmed: this message ends up in server logs, and the body of a
+    // self-hosted instance's error page can be arbitrarily large.
+    const detail = (typeof body === 'string' ? body : JSON.stringify(body)) ?? ''
+    super(`PostHog API error ${status}: ${detail.slice(0, 300)}`)
     this.name = 'PosthogApiError'
   }
 }
@@ -59,14 +63,23 @@ export class PosthogApiClient {
     return `${this.projectBaseUrl()}${normalized}`
   }
 
+  /**
+   * The host is user-supplied (self-hosted PostHog), so requests go through
+   * `safeFetch`: PostHog Cloud hosts are trusted as-is, anything else must
+   * be https and resolve to public addresses, and redirects are re-checked.
+   */
   private async requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-    const res = await fetch(url, {
-      ...init,
-      headers: {
-        ...this.authHeaders(),
-        ...(init?.headers as Record<string, string> | undefined),
+    const res = await safeFetch(
+      url,
+      {
+        ...init,
+        headers: {
+          ...this.authHeaders(),
+          ...(init?.headers as Record<string, string> | undefined),
+        },
       },
-    })
+      { trustedHosts: POSTHOG_CLOUD_HOSTS },
+    )
 
     if (!res.ok) {
       const text = await res.text().catch(() => '')

@@ -9,6 +9,11 @@ import { PosthogCredentialsService } from '../posthog/connection/credentials'
 import { StripeBackfillService } from '../stripe/sync/backfill.service'
 import { encryptForUser } from '../common/crypto/encryption'
 import { validateMcpConnection } from '../mcp/mcp-validate'
+import {
+  assertSafeOutboundUrl,
+  assertSafePosthogHost,
+  UnsafeUrlError,
+} from '../common/safe-outbound-url'
 import { OwnershipService } from '../common/ownership.service'
 import { ConnectionsRepository } from './connections.repository'
 
@@ -71,6 +76,10 @@ export class ConnectionsService {
     // A project-scoped connection must target one of the user's own
     // projects (service-role client: RLS won't stop a foreign id).
     if (dto.projectId) await this.ownership.assertProject(dto.projectId, userId)
+
+    // User-supplied URLs are checked BEFORE the base row is inserted, so a
+    // rejected URL can't leave an orphan connection behind.
+    await this.assertSafeConfigUrls(dto.type, dto.config)
 
     // 1. Insert base connection record
     // project_id: null ⇒ "Common" (shared across all projects).
@@ -209,6 +218,27 @@ export class ConnectionsService {
         `revokeWebhookKey failed (connection=${connectionId}, key=${keyId}): ${error.message}`,
       )
       throw new Error(error.message)
+    }
+  }
+
+  /**
+   * SSRF guard for user-supplied URLs (see common/safe-outbound-url.ts).
+   * Normalises `config.host` for PostHog in place; 400 on a rejected URL.
+   */
+  private async assertSafeConfigUrls(type: string, config: Record<string, unknown> | undefined) {
+    try {
+      if (type === 'posthog' && config) {
+        config.host = await assertSafePosthogHost(
+          (config.host as string | undefined) ?? 'https://app.posthog.com',
+        )
+      } else if (type === 'mcp' && typeof config?.serverUrl === 'string' && config.serverUrl.trim()) {
+        await assertSafeOutboundUrl(config.serverUrl.trim())
+      }
+    } catch (err) {
+      if (err instanceof UnsafeUrlError) {
+        throw new BadRequestException(`That URL isn't allowed: ${err.message}`)
+      }
+      throw err
     }
   }
 

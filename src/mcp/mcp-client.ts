@@ -16,6 +16,12 @@
  * (long-running sampling, server-pushed notifications), the SDK will
  * earn its keep; until then a 200-line file is the cheaper bet.
  *
+ * Outbound safety: `serverUrl` is user-supplied, so every request goes
+ * through `safeFetch` (https only, public addresses only, redirects
+ * re-checked — see `common/safe-outbound-url.ts`). Error messages never
+ * include the server's response body (it could be anything the URL
+ * returned); bodies are logged server-side, trimmed.
+ *
  * Transport notes:
  *   - Most modern remote MCP servers accept JSON-RPC over HTTP POST
  *     with `Content-Type: application/json`. The response may come
@@ -26,7 +32,14 @@
  *     design — a hosted backend can't reach them anyway.
  */
 
+import { Logger } from '@nestjs/common'
+import { safeFetch, UnsafeUrlError } from '../common/safe-outbound-url'
+
+const logger = new Logger('McpClient')
+
 const REQUEST_TIMEOUT_MS = 15_000
+/** How much of an upstream body we keep in SERVER logs (never sent to users). */
+const LOGGED_BODY_CHARS = 300
 const PROTOCOL_VERSION = '2024-11-05' // MCP spec version we negotiate with
 
 export type McpAuthType = 'none' | 'bearer' | 'custom_header'
@@ -98,13 +111,16 @@ async function rpc(
 
   let res: Response
   try {
-    res = await fetch(url, {
+    res = await safeFetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
       signal: controller.signal,
     })
   } catch (err) {
+    if (err instanceof UnsafeUrlError) {
+      throw new Error(`That MCP server URL isn't allowed: ${err.message}`)
+    }
     const reason = err instanceof Error ? err.message : String(err)
     if (controller.signal.aborted) {
       throw new Error(
@@ -118,14 +134,13 @@ async function rpc(
 
   if (!res.ok) {
     const bodyText = await safeReadText(res)
+    logger.warn(`MCP server HTTP ${res.status} body: ${bodyText.slice(0, LOGGED_BODY_CHARS)}`)
     if (res.status === 401 || res.status === 403) {
       throw new Error(
         `MCP server rejected the credentials (HTTP ${res.status}). Double-check the token / header value.`,
       )
     }
-    throw new Error(
-      `MCP server returned HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`,
-    )
+    throw new Error(`MCP server returned HTTP ${res.status}.`)
   }
 
   const ct = res.headers.get('content-type') ?? ''
@@ -137,9 +152,10 @@ async function rpc(
     try {
       parsed = JSON.parse(text)
     } catch {
+      logger.warn(`MCP server non-JSON response (${ct || 'unknown'}): ${text.slice(0, LOGGED_BODY_CHARS)}`)
       throw new Error(
         `MCP server returned a non-JSON response (content-type=${ct || 'unknown'}). ` +
-          `First chars: ${text.slice(0, 120)}`,
+          'Check that the URL points at an MCP endpoint.',
       )
     }
   }
