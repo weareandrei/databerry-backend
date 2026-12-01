@@ -29,8 +29,17 @@ const RULES: Rule[] = [
   // collapses to one row.
   { match: /^(not[\s_-]?set|\(not\s*set\))$/i,        key: 'unset',      label: 'Other',       color: '#CBC9CA' },
   { match: /(chatgpt|openai|chat\.openai)/i,          key: 'chatgpt',    label: 'ChatGPT',     color: '#10a37f' },
+  // Other AI assistants. Above `google`, which would claim gemini.google.com.
+  { match: /perplexity/i,                              key: 'perplexity', label: 'Perplexity',  color: '#20808D' },
+  { match: /(claude\.ai|anthropic)/i,                  key: 'claude',     label: 'Claude',      color: '#D97757' },
+  { match: /(gemini\.google|bard\.google)/i,           key: 'gemini',     label: 'Gemini',      color: '#4285F4' },
+  { match: /copilot/i,                                 key: 'copilot',    label: 'Copilot',     color: '#0EA5E9' },
+  { match: /deepseek/i,                                key: 'deepseek',   label: 'DeepSeek',    color: '#4D6BFE' },
+  { match: /(grok\.com|^grok$)/i,                      key: 'grok',       label: 'Grok',        color: '#18181B' },
   { match: /google/i,                                  key: 'google',     label: 'Google',      color: '#ffffff' },
-  { match: /(t\.co|twitter|x\.com)/i,                  key: 'x',          label: 'X',           color: '#4b5563' },
+  // Whole host only: a bare `t\.co` also matched "reddit.com",
+  // "producthunt.com", "microsoft.com"… and filed them under X.
+  { match: /(^|\.)(t\.co|x\.com)$|twitter/i,          key: 'x',          label: 'X',           color: '#4b5563' },
   { match: /reddit/i,                                  key: 'reddit',     label: 'Reddit',      color: '#F46719' },
   // Product Hunt — `producthunt.com` (and www.) referrers. Placed
   // before the generic fallthrough so launch-day traffic gets its
