@@ -37,6 +37,10 @@ import { GoogleOAuthClient, GoogleOAuthHttpError } from '../google-oauth.client'
 export type { GAProperty }
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
+const GOOGLE_SCOPES = [
+  'https://www.googleapis.com/auth/analytics.readonly',
+  'https://www.googleapis.com/auth/webmasters.readonly',
+]
 
 interface StoredTokens {
   userId: string
@@ -86,7 +90,10 @@ export class GoogleAnalyticsOAuthService {
     url.searchParams.set('client_id', this.clientId)
     url.searchParams.set('redirect_uri', redirectUri)
     url.searchParams.set('response_type', 'code')
-    url.searchParams.set('scope', 'https://www.googleapis.com/auth/analytics.readonly')
+    // Search Console rides on the same Google connection: the overview's
+    // "Searches" tab reads what people searched before landing on the site.
+    url.searchParams.set('scope', GOOGLE_SCOPES.join(' '))
+    url.searchParams.set('include_granted_scopes', 'true')
     url.searchParams.set('access_type', 'offline')
     url.searchParams.set('prompt', 'consent')
     url.searchParams.set('state', state)

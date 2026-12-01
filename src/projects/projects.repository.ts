@@ -47,6 +47,16 @@ export class ProjectsRepository {
       .eq('user_id', userId)
   }
 
+  async findWebsiteUrl(projectId: string, userId: string) {
+    return this.supabaseService
+      .getClient()
+      .from('projects')
+      .select('website_url')
+      .eq('id', projectId)
+      .eq('user_id', userId)
+      .maybeSingle()
+  }
+
   async findOwnerId(projectId: string) {
     return this.supabaseService
       .getClient()
