@@ -13,6 +13,7 @@ import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import type { AuthenticatedRequest } from '../common/types'
 import { PeopleService } from './people.service'
 import { PeopleSyncService } from './people-sync.service'
+import { PeopleTimelineService } from './timeline/people-timeline.service'
 
 /**
  * `GET /people` read surface for the cross-platform people graph
@@ -31,6 +32,7 @@ export class PeopleController {
   constructor(
     private readonly peopleService: PeopleService,
     private readonly peopleSyncService: PeopleSyncService,
+    private readonly peopleTimelineService: PeopleTimelineService,
   ) {}
 
   /**
@@ -88,6 +90,22 @@ export class PeopleController {
     )
 
     return { people, isResyncing, lastSyncedAt }
+  }
+
+  /**
+   * Everything that happened in the project between `from` and `to` (ISO
+   * timestamps, ≤ 93 days apart): visits, payments, sign-ups, custom
+   * events, plus the people involved. Declared before `:id` so
+   * "timeline" isn't read as a person id.
+   */
+  @Get('timeline')
+  timeline(
+    @Req() req: AuthenticatedRequest,
+    @Query('projectId') projectId: string,
+    @Query('from') from: string,
+    @Query('to') to: string,
+  ) {
+    return this.peopleTimelineService.getTimeline(req.authUser.id, projectId, from, to)
   }
 
   @Get(':id')

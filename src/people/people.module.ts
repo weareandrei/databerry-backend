@@ -9,6 +9,7 @@ import { StripeSync } from './sync-connectors/stripe.sync'
 import { PosthogSync } from './sync-connectors/posthog.sync'
 import { PeopleSyncService } from './people-sync.service'
 import { PeopleRepository } from './people.repository'
+import { PeopleTimelineService } from './timeline/people-timeline.service'
 
 /**
  * Cross-platform people graph.
@@ -28,6 +29,7 @@ import { PeopleRepository } from './people.repository'
     StripeSync,
     PosthogSync,
     PeopleSyncService,
+    PeopleTimelineService,
   ],
   exports: [
     PeopleService,
