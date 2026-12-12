@@ -115,6 +115,7 @@ export async function fetchUsersPanel(
   dateFrom: string,
   dateTo: string,
   limit: number,
+  tz: string,
 ): Promise<OverviewUsersResponse> {
   // GA is deliberately unsupported in this pass — frontend renders a
   // dedicated "requires PostHog" empty state instead of a generic one so
@@ -131,6 +132,7 @@ export async function fetchUsersPanel(
       dateTo,
       limit,
       deps.logger,
+      tz,
     ),
   )
   if (!res.ok) {

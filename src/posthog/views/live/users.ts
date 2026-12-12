@@ -3,11 +3,11 @@ import { dateRangeValues, POSTHOG_SOURCE_EXPR, tzDateRangeCondition } from './ho
 import { PosthogApiClient } from '../../posthog-api.client'
 
 export interface PosthogUserRow {
-  /** PostHog `distinct_id` — treat as opaque user pseudo-ID. */
+  /** The person's most recent PostHog `distinct_id` — treat as opaque user pseudo-ID. */
   pseudoId: string
   /** Raw initial referring domain. Normalised downstream. May be empty. */
   source: string
-  /** Active-time span for this user inside the range (min→max pageview). */
+  /** Time on site in the range: per-session first→last pageview spans, summed. */
   sessionSec: number
   /** ISO-8601 timestamp of the user's last pageview in the range. */
   lastSeen: string
@@ -31,10 +31,9 @@ export interface PosthogUserRow {
 /**
  * Per-user aggregation of pageview activity in the given range.
  *
- * We approximate "session time" as the span (max - min timestamp) within the
- * selected window. PostHog's native session model spans whatever event types
- * you configure it to; using the pageview span keeps the numbers consistent
- * with the rest of the Sources tab (both come from `$pageview`).
+ * One row per person. "Session time" is the sum, over the person's
+ * sessions in the window, of each session's first-to-last pageview span
+ * (pageview-based, consistent with the rest of the Sources tab).
  *
  * Ordered by most-recent-activity first; capped at `limit` to keep the
  * request bounded.
@@ -49,22 +48,44 @@ export async function fetchPosthogUsersList(
 ): Promise<PosthogUserRow[]> {
   const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)))
 
-  // Parens around BETWEEN are load-bearing — see fetchPosthogSourcesByBucket
-  // for the precedence-bug story. `tzDateBucket` handles the `toDate` +
-  // `toTimeZone` chain HogQL needs (toDate is single-arg in HogQL).
-  // Per-user aggregates added in May 2026 for the standalone
-  // `posthog_users` view: geoip (country code/name + city) and a
-  // distinct-`$session_id` count. `any(...)` for the geoip fields
-  // because they're denormalised per-event and we just want a
-  // representative value per user.
+  // One row per PERSON, not per distinct_id: PostHog gives the same human
+  // a new distinct_id when they log in (anonymous → identified), and
+  // `person_id` is the merged identity. Grouping by distinct_id listed
+  // such people twice.
   //
-  // `src` wraps the shared `POSTHOG_SOURCE_EXPR` (ref → utm_source →
-  // referring_domain) in `any(...)` so each user's source matches how
-  // the overview chart + Sources panel attribute the same visit — a
-  // Product Hunt visitor reads "ProductHunt" here too, not "direct".
-  // The wrapped expression is per-user-stable (all `$initial_*`), so
-  // `any` just picks that stable value.
-  const hogql = `SELECT distinct_id, any(${POSTHOG_SOURCE_EXPR}) AS src, dateDiff('second', min(timestamp), max(timestamp)) AS session_sec, max(timestamp) AS last_seen, any(properties.$geoip_country_code) AS country_code, any(properties.$geoip_country_name) AS country_name, any(properties.$geoip_city_name) AS city, count(distinct properties.$session_id) AS session_count FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY distinct_id ORDER BY last_seen DESC LIMIT ${safeLimit}`
+  // Time on site is summed per session (inner query: one row per
+  // person × `$session_id`), not first-to-last pageview across the whole
+  // range — that made someone who visited on Monday and again on Friday
+  // show four days on site. Pageviews without a session id add no time.
+  //
+  // The shown id is the person's most recent distinct_id (the identified
+  // one once they've logged in); geo is from their most recent session.
+  // `src` is the shared first-touch `POSTHOG_SOURCE_EXPR`, per-person
+  // stable, so `any` just picks it. Parens around the range condition are
+  // load-bearing — see fetchPosthogSourcesByBucket.
+  const sessions =
+    `SELECT person_id, ` +
+    `ifNull(toString(properties.$session_id), '') AS sid, ` +
+    `argMax(distinct_id, timestamp) AS did, ` +
+    `any(${POSTHOG_SOURCE_EXPR}) AS src, ` +
+    `min(timestamp) AS first_ts, ` +
+    `max(timestamp) AS last_ts, ` +
+    `any(properties.$geoip_country_code) AS country_code, ` +
+    `any(properties.$geoip_country_name) AS country_name, ` +
+    `any(properties.$geoip_city_name) AS city ` +
+    `FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} ` +
+    `GROUP BY person_id, sid`
+  const hogql =
+    `SELECT argMax(did, last_ts) AS pseudo_id, ` +
+    `any(src) AS src, ` +
+    `sum(if(sid = '', 0, dateDiff('second', first_ts, last_ts))) AS session_sec, ` +
+    `max(last_ts) AS last_seen, ` +
+    `argMax(country_code, last_ts) AS country_code, ` +
+    `argMax(country_name, last_ts) AS country_name, ` +
+    `argMax(city, last_ts) AS city, ` +
+    `countIf(sid != '') AS session_count ` +
+    `FROM (${sessions}) ` +
+    `GROUP BY person_id ORDER BY last_seen DESC LIMIT ${safeLimit}`
 
   try {
     const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {

@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common'
+import { BadGatewayException, Injectable, Logger } from '@nestjs/common'
 import { SupabaseService } from '../supabase/supabase.service'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { ConnectionHealthService } from '../connections/connection-health.service'
@@ -253,14 +253,15 @@ export class ProjectOverviewService {
     dateFrom: string,
     dateTo: string,
     limit = 100,
+    tz: string = 'UTC',
   ): Promise<OverviewUsersResponse> {
     this.logger.log(
-      `\n  ► fetchUsers   projectId=${projectId} ${dateFrom}→${dateTo}  limit=${limit}`,
+      `\n  ► fetchUsers   projectId=${projectId} ${dateFrom}→${dateTo}  limit=${limit} tz=${tz}`,
     )
 
     const provider = await this.pickTrafficProvider(userId, projectId)
     if (!provider) return { users: [], provider: null }
-    return fetchUsersPanel(this.deps, provider, dateFrom, dateTo, limit)
+    return fetchUsersPanel(this.deps, provider, dateFrom, dateTo, limit, tz)
   }
 
   /** Per-country visitor breakdown for the Countries tab — see `fetchCountriesPanel`. */
@@ -311,13 +312,15 @@ export class ProjectOverviewService {
     if (!conn) return { events: [] }
 
     if (conn.type === 'posthog') {
+      // A failure is an error, not "no events" — the picker says it
+      // couldn't load them instead of claiming the project has none.
       const ph = await getPosthogCredentials(connectionId, this.posthogCredentialsService)
-      if (!ph) return { events: [] }
-      // Picker degrades to "no events" on failure (the previous behaviour).
+      if (!ph) throw new BadGatewayException('PostHog credentials are missing for this connection')
       const res = await callProvider(this.deps, connectionId, () =>
         listPosthogEventNames(new PosthogApiClient(ph), this.logger),
       )
-      return { events: res.ok ? res.value.map(name => ({ name })) : [] }
+      if (!res.ok) throw new BadGatewayException('Couldn’t load events from PostHog')
+      return { events: res.value.map(name => ({ name })) }
     }
 
     // GA event names are a property — we don't enumerate them for now.

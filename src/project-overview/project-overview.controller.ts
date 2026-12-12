@@ -123,15 +123,19 @@ export class ProjectOverviewController {
     @Query('dateFrom') dateFrom: string,
     @Query('dateTo') dateTo: string,
     @Query('limit') limit: string | undefined,
+    @Query('tz') tz: string | undefined,
     @Req() req: AuthenticatedRequest,
   ) {
     const n = limit ? parseInt(limit, 10) : 100
+    const safeTz =
+      typeof tz === 'string' && /^[A-Za-z0-9_/+-]+$/.test(tz) ? tz : 'UTC'
     return this.service.fetchUsers(
       req.authUser.id,
       projectId,
       dateFrom,
       dateTo,
       isNaN(n) ? 100 : n,
+      safeTz,
     )
   }
 

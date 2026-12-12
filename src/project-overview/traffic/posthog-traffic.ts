@@ -6,8 +6,8 @@ import {
 } from '../../posthog/connection/credentials'
 import { PosthogApiClient } from '../../posthog/posthog-api.client'
 import {
-  fetchPosthogSourcesByBucket,
   fetchPosthogEventCountByBucket,
+  fetchPosthogSessionCountByBucket,
 } from '../../posthog/views/live/sources'
 
 /** PostHog credentials, or throw (a missing credential row is a broken connection, not "no data"). */
@@ -20,7 +20,7 @@ export async function requirePosthog(
   return new PosthogApiClient(ph)
 }
 
-/** PostHog sessions per bucket — per-source counts summed per bucket. */
+/** PostHog sessions per bucket (distinct `$session_id`) — conversion rate's denominator. */
 export async function fetchPosthogSessionsByBucket(
   posthogCredentialsService: PosthogCredentialsService,
   connectionId: string,
@@ -31,10 +31,8 @@ export async function fetchPosthogSessionsByBucket(
   logger: Logger,
 ): Promise<Map<string, number>> {
   const client = await requirePosthog(posthogCredentialsService, connectionId)
-  const rows = await fetchPosthogSourcesByBucket(client, dateFrom, dateTo, gran, logger, tz)
-  const out = new Map<string, number>()
-  for (const r of rows) out.set(r.bucketKey, (out.get(r.bucketKey) ?? 0) + r.value)
-  return out
+  const rows = await fetchPosthogSessionCountByBucket(client, dateFrom, dateTo, gran, logger, tz)
+  return new Map(rows.map(r => [r.bucketKey, r.value]))
 }
 
 /** Conversions per bucket from the configured PostHog connection. */

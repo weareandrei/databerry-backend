@@ -7,7 +7,7 @@ import { fetchPosthogSessionsByBucket, requirePosthog } from './posthog-traffic'
 
 /** Sessions per bucket from the traffic provider — used for
  *  conversion_rate's denominator. GA returns `sessions` directly;
- *  PostHog gives us per-source counts that we sum. */
+ *  PostHog counts distinct `$session_id`s. */
 export async function fetchSessionsByBucket(
   deps: OverviewDeps,
   provider: TrafficProvider,

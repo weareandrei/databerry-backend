@@ -72,21 +72,19 @@ export class PosthogViewsService {
 
   /**
    * Run a PostHog query for `connectionId`, recording the outcome on the
-   * connection's health. On failure returns `fallback` — these endpoints
-   * have always answered "empty" rather than erroring when PostHog fails,
-   * and the frontend relies on that; the failure is now at least visible
-   * on the connection (status / lastError).
+   * connection's health. A failure is thrown, never turned into an empty
+   * result: "PostHog is down" must not look like "no data" (the widgets
+   * and chat tools all handle errors and say so).
    */
-  private async orFallback<T>(connectionId: string, fallback: T, work: () => Promise<T>): Promise<T> {
+  private async tracked<T>(connectionId: string, work: () => Promise<T>): Promise<T> {
+    let result: T
     try {
-      const result = await work()
-      await this.health.markOk(connectionId)
-      return result
+      result = await work()
     } catch (err) {
-      this.logger.warn(`PostHog query failed (connection=${connectionId}): ${String(err)}`)
-      await this.health.markFailure(connectionId, err)
-      return fallback
+      throw await this.failed(connectionId, err)
     }
+    await this.health.markOk(connectionId)
+    return result
   }
 
   /** Record a failed query on health, then return the error to throw. */
@@ -171,7 +169,7 @@ export class PosthogViewsService {
     userId: string,
   ): Promise<string[]> {
     const client = await this.loadCredsForConnection(connectionId, userId)
-    return this.orFallback(connectionId, [] as string[], () => listPosthogEventNames(client, this.logger))
+    return this.tracked(connectionId, () => listPosthogEventNames(client, this.logger))
   }
 
   /**
@@ -206,7 +204,7 @@ export class PosthogViewsService {
   ): Promise<{ total: number; buckets: { date: string; count: number }[] }> {
     const client = await this.loadCredsForConnection(connectionId, userId)
     const { from, to, tz: tzLit } = buildViewFetchContext(dateFrom, dateTo, tz)
-    const rows = await this.orFallback(connectionId, [], () =>
+    const rows = await this.tracked(connectionId, () =>
       fetchPosthogEventCountByBucket(client, eventName, from, to, 'daily', this.logger, tzLit),
     )
     const buckets = rows.map(r => ({ date: r.bucketKey, count: r.value }))
@@ -258,7 +256,7 @@ export class PosthogViewsService {
     const granularity: 'hourly' | 'daily' =
       mode === 'daily' || (!mode && from === to) ? 'hourly' : 'daily'
 
-    const rows = await this.orFallback(connectionId, [], () =>
+    const rows = await this.tracked(connectionId, () =>
       fetchPosthogEventCountByBucket(client, eventName, from, to, granularity, this.logger, tzLit),
     )
 
@@ -513,7 +511,7 @@ export class PosthogViewsService {
     )
 
     const { client } = await this.loadViewAndCreds(connectionId, viewId, userId)
-    const users = await this.orFallback(connectionId, [] as PosthogUserRow[], () =>
+    const users = await this.tracked(connectionId, () =>
       fetchPosthogUsersList(client, from, to, 500, this.logger, tzLit),
     )
     return { users }

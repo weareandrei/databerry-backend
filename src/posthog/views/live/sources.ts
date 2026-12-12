@@ -170,6 +170,42 @@ export async function fetchPosthogVisitorsTotal(
 }
 
 /**
+ * Sessions per bucket — distinct `$session_id` values among `$pageview`
+ * events. The denominator for conversion rate, matching GA's `sessions`
+ * metric. (Summing pageviews here, as this once did, made PostHog
+ * conversion rates several times lower than the real figure.)
+ *
+ * A session that crosses a bucket boundary counts in both buckets, the
+ * same way GA attributes sessions per day.
+ */
+export async function fetchPosthogSessionCountByBucket(
+  client: PosthogApiClient,
+  dateFrom: string,
+  dateTo: string,
+  granularity: BucketGranularity,
+  logger: Logger,
+  tz: string = 'UTC',
+): Promise<{ bucketKey: string; value: number }[]> {
+  const timeExpr = granularity === 'hourly' ? hourBucketExpr(tz) : tzDateBucket(tz)
+  const hogql = `SELECT ${timeExpr} AS bucket, count(DISTINCT properties.$session_id) FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY bucket ORDER BY bucket DESC LIMIT ${HOGQL_MAX_GROUP_ROWS}`
+
+  try {
+    const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
+      results?: [unknown, number][]
+    }
+    return (json.results ?? [])
+      .map(([bucket, count]) => ({
+        bucketKey: normalizeBucketKey(bucket),
+        value: Number(count) || 0,
+      }))
+      .reverse()
+  } catch (err) {
+    logger.error(`PostHog sessions query failed: ${String(err)}`)
+    throw err
+  }
+}
+
+/**
  * Count of a given event per bucket (no source split). Used for conversions.
  * `tz` controls the timezone in which buckets are emitted (default UTC).
  */
