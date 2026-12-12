@@ -1,26 +1,15 @@
 import {
   BadRequestException,
-  Body,
   Controller,
   HttpException,
   HttpStatus,
   Logger,
   Post,
 } from '@nestjs/common'
+import { Throttle } from '@nestjs/throttler'
+import { ValidBody } from '../common/validation/zod.pipe'
+import { ContactBody } from './contact.schemas'
 import { ContactService } from './contact.service'
-
-interface ContactPostBody {
-  email?: string
-  message?: string
-  /**
-   * Honeypot field — visible only to bots that auto-fill every input
-   * they find. Real users never touch this. Any non-empty value =>
-   * silently 200 with a fake id (don't tell the bot it failed; just
-   * absorb the submission and move on). Field name is intentionally
-   * generic ("website") so the bot has no reason to skip it.
-   */
-  website?: string
-}
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const MAX_MESSAGE_LEN = 5_000
@@ -46,8 +35,10 @@ export class ContactController {
 
   constructor(private readonly contactService: ContactService) {}
 
+  // Public form: 5 messages per 10 minutes per IP.
+  @Throttle({ default: { limit: 5, ttl: 600_000 } })
   @Post()
-  async send(@Body() body: ContactPostBody) {
+  async send(@ValidBody(ContactBody) body: ContactBody) {
     // Honeypot: any non-empty value means a bot filled the hidden
     // field. Pretend we processed it (200 + fake id) so the bot has
     // no signal that its attack failed and doesn't iterate. Log it
@@ -58,10 +49,7 @@ export class ContactController {
     }
 
     if (!this.contactService.isConfigured()) {
-      throw new HttpException(
-        'Email service is not configured',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      )
+      throw new HttpException('Email service is not configured', HttpStatus.SERVICE_UNAVAILABLE)
     }
 
     const email = (body.email ?? '').trim()

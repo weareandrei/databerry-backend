@@ -1,20 +1,9 @@
-import {
-  BadRequestException,
-  Body,
-  Controller,
-  Get,
-  Param,
-  Post,
-  Req,
-  UseGuards,
-} from '@nestjs/common'
+import { Controller, Get, Param, Post, Req, UseGuards } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
 import type { AuthenticatedRequest } from '../../common/types'
+import { ValidBody } from '../../common/validation/zod.pipe'
+import { SetProductsBody } from './products.schemas'
 import { StripeProductsService } from './products.service'
-
-interface SetProductsBody {
-  productIds: unknown
-}
 
 @UseGuards(SupabaseAuthGuard)
 @Controller('stripe')
@@ -30,10 +19,7 @@ export class StripeProductsController {
     @Param('connectionId') connectionId: string,
     @Req() req: AuthenticatedRequest,
   ) {
-    return this.stripeProductsService.listProductsForConnection(
-      connectionId,
-      req.authUser.id,
-    )
+    return this.stripeProductsService.listProductsForConnection(connectionId, req.authUser.id)
   }
 
   /**
@@ -42,15 +28,12 @@ export class StripeProductsController {
   @Post('connections/:connectionId/products')
   async saveProducts(
     @Param('connectionId') connectionId: string,
-    @Body() body: SetProductsBody,
+    @ValidBody(SetProductsBody) body: SetProductsBody,
     @Req() req: AuthenticatedRequest,
   ) {
-    if (!Array.isArray(body?.productIds) || !body.productIds.every(id => typeof id === 'string')) {
-      throw new BadRequestException('productIds must be an array of strings')
-    }
     return this.stripeProductsService.setProductFilter(
       connectionId,
-      body.productIds as string[],
+      body.productIds,
       req.authUser.id,
     )
   }

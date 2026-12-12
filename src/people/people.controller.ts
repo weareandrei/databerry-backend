@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  Body,
   Controller,
   Get,
   Param,
@@ -9,8 +8,11 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common'
+import { Throttle } from '@nestjs/throttler'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import type { AuthenticatedRequest } from '../common/types'
+import { ValidBody } from '../common/validation/zod.pipe'
+import { SyncPeopleBody } from './people.schemas'
 import { PeopleService } from './people.service'
 import { PeopleSyncService } from './people-sync.service'
 import { PeopleTimelineService } from './timeline/people-timeline.service'
@@ -41,11 +43,9 @@ export class PeopleController {
    * button + the 3-dots menu item in the Users view. Body:
    * `{ projectId }`.
    */
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('sync')
-  sync(
-    @Req() req: AuthenticatedRequest,
-    @Body() body: { projectId?: string },
-  ) {
+  sync(@Req() req: AuthenticatedRequest, @ValidBody(SyncPeopleBody) body: SyncPeopleBody) {
     if (!body?.projectId) {
       throw new BadRequestException('projectId is required')
     }

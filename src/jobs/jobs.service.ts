@@ -4,6 +4,7 @@ import {
   Logger,
   OnApplicationBootstrap,
 } from '@nestjs/common'
+import * as Sentry from '@sentry/nestjs'
 import { PgBoss } from 'pg-boss'
 import { QUEUES, type QueueSpec } from './queues'
 
@@ -107,9 +108,18 @@ export class JobsService implements OnApplicationBootstrap, BeforeApplicationShu
             )
             return output
           } catch (err) {
-            this.logger.warn(
-              `✗ ${spec.name} ${job.id} attempt ${job.retryCount + 1}: ${errorMessage(err)}`,
-            )
+            const final = job.retryCount >= spec.retryLimit
+            const line = `✗ ${spec.name} ${job.id} attempt ${job.retryCount + 1}${final ? ' (final)' : ''}: ${errorMessage(err)}`
+            if (final) {
+              this.logger.error(line)
+              // Retries are exhausted — someone needs to look at this one.
+              Sentry.captureException(err, {
+                tags: { job: spec.name },
+                extra: { jobId: job.id, attempts: job.retryCount + 1, data: job.data },
+              })
+            } else {
+              this.logger.warn(line)
+            }
             throw err
           }
         },

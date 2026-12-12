@@ -5,7 +5,6 @@ import {
   Patch,
   Delete,
   Param,
-  Body,
   Req,
   UseGuards,
   HttpCode,
@@ -13,8 +12,9 @@ import {
 } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { FoldersService } from './folders.service'
-import type { CreateFolderDto, UpdateFolderDto } from './folders.service'
 import type { AuthenticatedRequest } from '../common/types'
+import { ValidBody } from '../common/validation/zod.pipe'
+import { CreateFolderBody, UpdateFolderBody } from './folders.schemas'
 
 @Controller('folders')
 @UseGuards(SupabaseAuthGuard)
@@ -32,12 +32,16 @@ export class FoldersController {
   }
 
   @Post()
-  create(@Body() dto: CreateFolderDto, @Req() req: AuthenticatedRequest) {
+  create(@ValidBody(CreateFolderBody) dto: CreateFolderBody, @Req() req: AuthenticatedRequest) {
     return this.foldersService.createFolder(dto, req.authUser.id)
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() dto: UpdateFolderDto, @Req() req: AuthenticatedRequest) {
+  update(
+    @Param('id') id: string,
+    @ValidBody(UpdateFolderBody) dto: UpdateFolderBody,
+    @Req() req: AuthenticatedRequest,
+  ) {
     return this.foldersService.updateFolder(id, dto, req.authUser.id)
   }
 

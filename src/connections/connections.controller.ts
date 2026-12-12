@@ -5,7 +5,6 @@ import {
   Patch,
   Delete,
   Param,
-  Body,
   Query,
   Req,
   UseGuards,
@@ -14,12 +13,14 @@ import {
 } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { ConnectionsService } from './connections.service'
-import type {
-  CreateConnectionDto,
-  UpdateConnectionDto,
-  UpdateConnectionProjectDto,
-} from './connections.service'
 import type { AuthenticatedRequest } from '../common/types'
+import { ValidBody } from '../common/validation/zod.pipe'
+import {
+  CreateConnectionBody,
+  CreateWebhookKeyBody,
+  UpdateConnectionBody,
+  UpdateConnectionProjectBody,
+} from './connections.schemas'
 
 @Controller('connections')
 @UseGuards(SupabaseAuthGuard)
@@ -38,12 +39,19 @@ export class ConnectionsController {
   }
 
   @Post()
-  create(@Body() dto: CreateConnectionDto, @Req() req: AuthenticatedRequest) {
+  create(
+    @ValidBody(CreateConnectionBody) dto: CreateConnectionBody,
+    @Req() req: AuthenticatedRequest,
+  ) {
     return this.connectionsService.createConnection(dto, req.authUser.id)
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() dto: UpdateConnectionDto, @Req() req: AuthenticatedRequest) {
+  update(
+    @Param('id') id: string,
+    @ValidBody(UpdateConnectionBody) dto: UpdateConnectionBody,
+    @Req() req: AuthenticatedRequest,
+  ) {
     return this.connectionsService.updateConnection(id, dto, req.authUser.id)
   }
 
@@ -51,7 +59,7 @@ export class ConnectionsController {
   @Patch(':id/project')
   updateProject(
     @Param('id') id: string,
-    @Body() dto: UpdateConnectionProjectDto,
+    @ValidBody(UpdateConnectionProjectBody) dto: UpdateConnectionProjectBody,
     @Req() req: AuthenticatedRequest,
   ) {
     return this.connectionsService.updateConnectionProject(id, dto, req.authUser.id)
@@ -68,13 +76,21 @@ export class ConnectionsController {
   }
 
   @Post(':id/webhook-keys')
-  createWebhookKey(@Param('id') id: string, @Body() body: { name: string }, @Req() req: AuthenticatedRequest) {
+  createWebhookKey(
+    @Param('id') id: string,
+    @ValidBody(CreateWebhookKeyBody) body: CreateWebhookKeyBody,
+    @Req() req: AuthenticatedRequest,
+  ) {
     return this.connectionsService.createWebhookKey(id, body.name, req.authUser.id)
   }
 
   @Delete(':id/webhook-keys/:keyId')
   @HttpCode(HttpStatus.NO_CONTENT)
-  revokeWebhookKey(@Param('id') id: string, @Param('keyId') keyId: string, @Req() req: AuthenticatedRequest) {
+  revokeWebhookKey(
+    @Param('id') id: string,
+    @Param('keyId') keyId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
     return this.connectionsService.revokeWebhookKey(id, keyId, req.authUser.id)
   }
 

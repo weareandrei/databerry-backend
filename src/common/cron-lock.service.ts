@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto'
 import { hostname } from 'os'
 import { SupabaseService } from '../supabase/supabase.service'
 import { isMissingSchemaError, warnOnce } from './schema-compat'
+import * as Sentry from '@sentry/nestjs'
 
 /**
  * "Only one run at a time" for @Cron jobs.
@@ -46,6 +47,10 @@ export class CronLockService {
       leased = lease === 'acquired'
       await fn()
       return true
+    } catch (err) {
+      // Crons run outside any request, so no filter would report this.
+      Sentry.captureException(err, { tags: { cron: name } })
+      throw err
     } finally {
       this.running.delete(name)
       if (leased) await this.release(name)

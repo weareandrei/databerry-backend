@@ -38,7 +38,7 @@ function stripServerOwnedConfig(config: Record<string, unknown> | undefined | nu
 
 export interface CreateViewDto {
   projectId: string
-  folderId?: string
+  folderId?: string | null
   connectionId?: string | null
   connectionType: string
   type: string

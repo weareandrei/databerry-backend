@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  Body,
   Controller,
   Get,
   Headers,
@@ -11,7 +10,9 @@ import {
   UseGuards,
 } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
+import { ValidBody } from '../../common/validation/zod.pipe'
 import { VercelApiClient } from '../vercel-api.client'
+import { ListVercelProjectsBody } from './connection.schemas'
 
 /**
  * Lists the Vercel projects a token can see, for the connection picker.
@@ -26,10 +27,10 @@ export class VercelConnectionController {
   @Post('projects')
   @HttpCode(HttpStatus.OK)
   async listProjects(
-    @Body() body: { token?: string } | undefined,
+    @ValidBody(ListVercelProjectsBody) body: ListVercelProjectsBody,
     @Headers('x-vercel-token') headerToken: string | undefined,
   ) {
-    return this.projectsFor(body?.token ?? headerToken)
+    return this.projectsFor(body.token ?? headerToken)
   }
 
   // TODO remove once frontend sends it in the body

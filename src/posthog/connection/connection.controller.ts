@@ -1,7 +1,6 @@
 import {
   BadGatewayException,
   BadRequestException,
-  Body,
   Controller,
   Logger,
   Post,
@@ -18,6 +17,8 @@ import {
 } from '../../common/safe-outbound-url'
 import { PHC_KEY_MESSAGE, rejectedKeyMessage } from './verify'
 import { listScopedPosthogProjects } from './scoped-projects'
+import { ValidBody } from '../../common/validation/zod.pipe'
+import { ListPosthogProjectsBody } from './connection.schemas'
 
 /**
  * One-shot project lookup used by the PostHog connection flow.
@@ -34,14 +35,6 @@ import { listScopedPosthogProjects } from './scoped-projects'
  * logs. Behaviour is otherwise identical.
  */
 
-interface ListProjectsBody {
-  apiKey: string
-  /** PostHog API host. Typically `https://us.posthog.com` or
-   *  `https://eu.posthog.com`. Required — the frontend always picks
-   *  one before submitting. */
-  host: string
-}
-
 interface PosthogProjectRow {
   id: number
   name: string
@@ -54,7 +47,7 @@ export class PosthogConnectionController {
   private readonly logger = new Logger(PosthogConnectionController.name)
 
   @Post('projects')
-  async listProjects(@Body() body: ListProjectsBody) {
+  async listProjects(@ValidBody(ListPosthogProjectsBody) body: ListPosthogProjectsBody) {
     const apiKey = body.apiKey?.trim()
     if (!apiKey) throw new UnauthorizedException('Missing PostHog API key')
     if (!body.host?.trim()) throw new BadGatewayException('Missing PostHog host')
@@ -88,9 +81,7 @@ export class PosthogConnectionController {
       const responseBody = await res.json().catch(() => ({}))
       // Log the upstream payload server-side (trimmed); surface a clean
       // status to the client so we don't leak the response.
-      this.logger.warn(
-        `PostHog API ${res.status}: ${JSON.stringify(responseBody).slice(0, 300)}`,
-      )
+      this.logger.warn(`PostHog API ${res.status}: ${JSON.stringify(responseBody).slice(0, 300)}`)
       // 401 / 403 → bad API key (or a key without read access on
       // Projects). Surfacing the two most common gotchas — typo in
       // the key, and region mismatch — in plain language so the

@@ -5,7 +5,6 @@ import {
   Patch,
   Delete,
   Param,
-  Body,
   Req,
   UseGuards,
   HttpCode,
@@ -13,8 +12,9 @@ import {
 } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { ProjectsService } from './projects.service'
-import type { CreateProjectDto, UpdateProjectDto } from './projects.service'
 import type { AuthenticatedRequest } from '../common/types'
+import { ValidBody } from '../common/validation/zod.pipe'
+import { CreateProjectBody, UpdateProjectBody } from './projects.schemas'
 
 @Controller('projects')
 @UseGuards(SupabaseAuthGuard)
@@ -27,12 +27,16 @@ export class ProjectsController {
   }
 
   @Post()
-  create(@Body() dto: CreateProjectDto, @Req() req: AuthenticatedRequest) {
+  create(@ValidBody(CreateProjectBody) dto: CreateProjectBody, @Req() req: AuthenticatedRequest) {
     return this.projectsService.createProject(dto, req.authUser.id)
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() dto: UpdateProjectDto, @Req() req: AuthenticatedRequest) {
+  update(
+    @Param('id') id: string,
+    @ValidBody(UpdateProjectBody) dto: UpdateProjectBody,
+    @Req() req: AuthenticatedRequest,
+  ) {
     return this.projectsService.updateProject(id, dto, req.authUser.id)
   }
 

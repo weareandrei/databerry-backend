@@ -1,20 +1,12 @@
-import {
-  Body,
-  Controller,
-  Get,
-  Logger,
-  Patch,
-  Query,
-  Req,
-  Res,
-  UseGuards,
-} from '@nestjs/common'
+import { Controller, Get, Logger, Patch, Query, Req, Res, UseGuards } from '@nestjs/common'
 import type { Request } from 'express'
 import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
 import { GoogleAnalyticsOAuthService } from './oauth'
 import { GoogleAnalyticsPropertiesService } from './properties'
 import { OAuthContextService } from '../../connections/oauth-context'
 import type { AuthenticatedRequest } from '../../common/types'
+import { ValidBody } from '../../common/validation/zod.pipe'
+import { SaveGaPropertyBody } from './connection.schemas'
 
 /** Derive the backend's own public base URL from request headers. */
 function backendBaseUrl(req: Request): string {
@@ -98,7 +90,7 @@ export class GoogleAnalyticsConnectionController {
   @Patch('property')
   async saveProperty(
     @Query('connectionId') connectionId: string,
-    @Body() body: { propertyId: string },
+    @ValidBody(SaveGaPropertyBody) body: SaveGaPropertyBody,
     @Req() req: AuthenticatedRequest,
   ) {
     await this.propertiesService.saveProperty(connectionId, body.propertyId, req.authUser.id)

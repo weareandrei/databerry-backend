@@ -1,21 +1,10 @@
-import {
-  Body,
-  Controller,
-  HttpException,
-  HttpStatus,
-  Logger,
-  Post,
-  Req,
-  UseGuards,
-} from '@nestjs/common'
+import { Controller, HttpException, HttpStatus, Logger, Post, Req, UseGuards } from '@nestjs/common'
+import { Throttle } from '@nestjs/throttler'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
-import { ChatService, type ChatMessageParam } from './chat.service'
+import { ChatService } from './chat.service'
 import type { AuthenticatedRequest } from '../common/types'
-
-interface ChatPostBody {
-  messages?: ChatMessageParam[]
-  tz?: string | null
-}
+import { ValidBody } from '../common/validation/zod.pipe'
+import { ChatBody } from './chat.schemas'
 
 /**
  * `POST /chat` — single endpoint for the Ask-AI page. Behind
@@ -35,13 +24,12 @@ export class ChatController {
 
   constructor(private readonly chatService: ChatService) {}
 
+  // Each message is a paid AI call: 20 a minute.
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @Post()
-  async chat(@Body() body: ChatPostBody, @Req() req: AuthenticatedRequest) {
+  async chat(@ValidBody(ChatBody) body: ChatBody, @Req() req: AuthenticatedRequest) {
     if (!this.chatService.isConfigured()) {
-      throw new HttpException(
-        'Server is missing GEMINI_API_KEY',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      )
+      throw new HttpException('Server is missing GEMINI_API_KEY', HttpStatus.SERVICE_UNAVAILABLE)
     }
 
     const { messages, tz } = body
@@ -53,11 +41,7 @@ export class ChatController {
     }
 
     try {
-      const result = await this.chatService.runAgent(
-        messages,
-        req.authUser.id,
-        tz ?? null,
-      )
+      const result = await this.chatService.runAgent(messages, req.authUser.id, tz ?? null)
       return result
     } catch (err) {
       // Log the full thing for ops (name + stack); send only the

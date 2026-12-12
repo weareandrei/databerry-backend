@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  Body,
   Controller,
   HttpException,
   HttpStatus,
@@ -9,15 +8,13 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common'
+import { Throttle } from '@nestjs/throttler'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import type { AuthenticatedRequest } from '../common/types'
 import { SupabaseService } from '../supabase/supabase.service'
+import { ValidBody } from '../common/validation/zod.pipe'
+import { SuggestionBody } from './suggestions.schemas'
 import { SuggestionsService } from './suggestions.service'
-
-interface SuggestionPostBody {
-  /** Free-text feature suggestion. Trimmed + length-capped server-side. */
-  suggestion?: string
-}
 
 const MAX_SUGGESTION_LEN = 5_000
 const MIN_SUGGESTION_LEN = 3
@@ -43,23 +40,17 @@ export class SuggestionsController {
   ) {}
 
   @UseGuards(SupabaseAuthGuard)
+  // Sends an email to the team: 10 an hour.
+  @Throttle({ default: { limit: 10, ttl: 3_600_000 } })
   @Post()
-  async submit(
-    @Req() req: AuthenticatedRequest,
-    @Body() body: SuggestionPostBody,
-  ) {
+  async submit(@Req() req: AuthenticatedRequest, @ValidBody(SuggestionBody) body: SuggestionBody) {
     if (!this.suggestionsService.isConfigured()) {
-      throw new HttpException(
-        'Email service is not configured',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      )
+      throw new HttpException('Email service is not configured', HttpStatus.SERVICE_UNAVAILABLE)
     }
 
     const suggestion = (body.suggestion ?? '').trim()
     if (suggestion.length < MIN_SUGGESTION_LEN) {
-      throw new BadRequestException(
-        `Suggestion is too short — please share a few more words.`,
-      )
+      throw new BadRequestException(`Suggestion is too short — please share a few more words.`)
     }
     if (suggestion.length > MAX_SUGGESTION_LEN) {
       throw new BadRequestException(
@@ -77,9 +68,7 @@ export class SuggestionsController {
         .getClient()
         .auth.admin.getUserById(req.authUser.id)
       if (error) {
-        this.logger.warn(
-          `Could not look up email for user ${req.authUser.id}: ${error.message}`,
-        )
+        this.logger.warn(`Could not look up email for user ${req.authUser.id}: ${error.message}`)
       }
       userEmail = data?.user?.email ?? null
     } catch (err) {

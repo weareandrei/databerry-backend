@@ -11,12 +11,15 @@ import {
   BadRequestException,
   InternalServerErrorException,
 } from '@nestjs/common'
+import { SkipThrottle } from '@nestjs/throttler'
 import { CustomWebhookService } from './custom-webhook.service'
 import { StripeWebhookService } from '../stripe/webhook/handler'
 import { PosthogWebhookService } from '../posthog/webhook/handler'
 import { StripeEventLedger } from '../common/stripe-event-ledger.service'
 
-// This controller has NO auth guard — PostHog and Stripe call it directly
+// This controller has NO auth guard — PostHog and Stripe call it directly.
+// No rate limit either: providers burst and retry, and a 429 loses events.
+@SkipThrottle()
 @Controller('webhooks')
 export class WebhooksController {
   private readonly logger = new Logger(WebhooksController.name)
@@ -38,9 +41,7 @@ export class WebhooksController {
     // Single structured line — keeps log aggregators (Datadog/Logflare/etc.)
     // happy and lets us grep by `PostHog webhook` without wrestling with the
     // ASCII border that the previous `console.log` block emitted.
-    this.logger.log(
-      `PostHog webhook  connectionId=${connectionId}  viewId=${viewId}`,
-    )
+    this.logger.log(`PostHog webhook  connectionId=${connectionId}  viewId=${viewId}`)
     // The payload is NOT logged: it's an end-user's event (person
     // properties, emails, URLs). Log only the event name.
     this.logger.debug(`PostHog webhook event=${String(payload?.event ?? '(none)')}`)

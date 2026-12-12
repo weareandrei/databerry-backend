@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  Body,
   Controller,
   HttpException,
   HttpStatus,
@@ -9,17 +8,13 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common'
+import { Throttle } from '@nestjs/throttler'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import type { AuthenticatedRequest } from '../common/types'
 import { SupabaseService } from '../supabase/supabase.service'
+import { ValidBody } from '../common/validation/zod.pipe'
+import { FeedbackBody } from './feedback.schemas'
 import { FeedbackService } from './feedback.service'
-
-interface FeedbackPostBody {
-  /** 1-5 emoji ladder (1 = very unhappy, 5 = very happy). Required. */
-  rating?: number
-  /** Optional free-text comment. Capped server-side at 5k chars. */
-  message?: string
-}
 
 const MAX_MESSAGE_LEN = 5_000
 
@@ -49,16 +44,12 @@ export class FeedbackController {
   ) {}
 
   @UseGuards(SupabaseAuthGuard)
+  // Sends an email to the team: 10 an hour.
+  @Throttle({ default: { limit: 10, ttl: 3_600_000 } })
   @Post()
-  async submit(
-    @Req() req: AuthenticatedRequest,
-    @Body() body: FeedbackPostBody,
-  ) {
+  async submit(@Req() req: AuthenticatedRequest, @ValidBody(FeedbackBody) body: FeedbackBody) {
     if (!this.feedbackService.isConfigured()) {
-      throw new HttpException(
-        'Email service is not configured',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      )
+      throw new HttpException('Email service is not configured', HttpStatus.SERVICE_UNAVAILABLE)
     }
 
     // Coerce rating to an int and validate. We round (rather than
@@ -92,9 +83,7 @@ export class FeedbackController {
         .getClient()
         .auth.admin.getUserById(req.authUser.id)
       if (error) {
-        this.logger.warn(
-          `Could not look up email for user ${req.authUser.id}: ${error.message}`,
-        )
+        this.logger.warn(`Could not look up email for user ${req.authUser.id}: ${error.message}`)
       }
       userEmail = data?.user?.email ?? null
     } catch (err) {

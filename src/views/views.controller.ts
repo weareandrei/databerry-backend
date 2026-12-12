@@ -5,7 +5,6 @@ import {
   Post,
   Delete,
   Param,
-  Body,
   Query,
   Req,
   UseGuards,
@@ -14,8 +13,9 @@ import {
 } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { ViewsService } from './views.service'
-import type { CreateViewDto } from './views.service'
 import type { AuthenticatedRequest } from '../common/types'
+import { ValidBody } from '../common/validation/zod.pipe'
+import { CreateViewBody, ReorderViewsBody, UpdateViewBody } from './views.schemas'
 
 @Controller('views')
 @UseGuards(SupabaseAuthGuard)
@@ -55,7 +55,7 @@ export class ViewsController {
     // Resolve date range: explicit dateFrom/dateTo take priority;
     // legacy `date` param maps to single-day range for backward compat
     const from = dateFrom ?? date
-    const to   = dateTo ?? date
+    const to = dateTo ?? date
 
     if (projectId) {
       return this.viewsService.getViewsByProject(projectId, req.authUser.id, from, to)
@@ -64,7 +64,7 @@ export class ViewsController {
   }
 
   @Post()
-  create(@Body() dto: CreateViewDto, @Req() req: AuthenticatedRequest) {
+  create(@ValidBody(CreateViewBody) dto: CreateViewBody, @Req() req: AuthenticatedRequest) {
     return this.viewsService.createView(dto, req.authUser.id)
   }
 
@@ -82,15 +82,11 @@ export class ViewsController {
    */
   @Patch('reorder')
   @HttpCode(HttpStatus.NO_CONTENT)
-  reorder(
-    @Body()
-    dto: { projectId: string; folderId: string | null; orderedViewIds: string[] },
-    @Req() req: AuthenticatedRequest,
-  ) {
+  reorder(@ValidBody(ReorderViewsBody) dto: ReorderViewsBody, @Req() req: AuthenticatedRequest) {
     return this.viewsService.reorderViews(
       req.authUser.id,
       dto.projectId,
-      dto.folderId ?? null,
+      dto.folderId,
       dto.orderedViewIds,
     )
   }
@@ -98,7 +94,7 @@ export class ViewsController {
   @Patch(':id')
   update(
     @Param('id') id: string,
-    @Body() dto: { config?: Record<string, unknown>; name?: string; connectionId?: string | null },
+    @ValidBody(UpdateViewBody) dto: UpdateViewBody,
     @Req() req: AuthenticatedRequest,
   ) {
     return this.viewsService.updateView(id, dto, req.authUser.id)

@@ -1,8 +1,9 @@
-import { Body, Controller, Get, Put, Req, UseGuards } from '@nestjs/common'
+import { Controller, Get, Put, Req, UseGuards } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { UserSettingsService } from './user-settings.service'
-import type { UpdateUserSettingsDto } from './user-settings.service'
+import { UpdateUserSettingsBody } from './user-settings.schemas'
 import type { AuthenticatedRequest } from '../common/types'
+import { ValidBody } from '../common/validation/zod.pipe'
 
 @UseGuards(SupabaseAuthGuard)
 @Controller('user-settings')
@@ -15,7 +16,10 @@ export class UserSettingsController {
   }
 
   @Put()
-  async update(@Body() dto: UpdateUserSettingsDto, @Req() req: AuthenticatedRequest) {
+  async update(
+    @ValidBody(UpdateUserSettingsBody) dto: UpdateUserSettingsBody,
+    @Req() req: AuthenticatedRequest,
+  ) {
     return this.userSettingsService.update(req.authUser.id, dto)
   }
 }

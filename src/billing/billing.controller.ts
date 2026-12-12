@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  Body,
   Controller,
   Headers,
   HttpCode,
@@ -12,9 +11,12 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common'
+import { SkipThrottle, Throttle } from '@nestjs/throttler'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { BillingService } from './billing.service'
 import { StripeEventLedger } from '../common/stripe-event-ledger.service'
+import { ValidBody } from '../common/validation/zod.pipe'
+import { CheckoutSessionBody } from './billing.schemas'
 
 /**
  * Billing HTTP surface — two endpoints:
@@ -46,11 +48,12 @@ export class BillingController {
     private readonly stripeEventLedger: StripeEventLedger,
   ) {}
 
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('checkout-session')
   @UseGuards(SupabaseAuthGuard)
   async createCheckoutSession(
     @Req() req: any,
-    @Body() body: { planId?: string },
+    @ValidBody(CheckoutSessionBody) body: CheckoutSessionBody,
   ): Promise<{ url: string }> {
     if (!body.planId || typeof body.planId !== 'string') {
       throw new BadRequestException('Missing planId in request body')
@@ -68,6 +71,8 @@ export class BillingController {
    * answers 500 so Stripe retries — previously this returned 200 before
    * processing, so a transient DB error silently lost a plan change.
    */
+  // Stripe bursts and retries; a 429 would lose plan changes.
+  @SkipThrottle()
   @Post('webhook')
   @HttpCode(HttpStatus.OK)
   async handleWebhook(

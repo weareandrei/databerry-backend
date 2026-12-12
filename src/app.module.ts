@@ -1,6 +1,12 @@
 import { Module } from '@nestjs/common'
-import { APP_INTERCEPTOR } from '@nestjs/core'
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core'
 import { ScheduleModule } from '@nestjs/schedule'
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler'
+import { SentryGlobalFilter, SentryModule as ErrorTrackingModule } from '@sentry/nestjs/setup'
+import { LoggerModule } from 'nestjs-pino'
+import { loggerConfig } from './common/logging/logger.config'
+import { QueryParamsPipe } from './common/validation/query-params.pipe'
+import { HealthModule } from './health/health.module'
 import { SupabaseModule } from './supabase/supabase.module'
 import { DbModule } from './db/db.module'
 import { JobsModule } from './jobs/jobs.module'
@@ -32,7 +38,19 @@ import { ConnectionHealthInterceptor } from './connections/connection-health.int
 
 @Module({
   imports: [
+    // Error tracking (no-op without SENTRY_DSN — see instrument.ts).
+    ErrorTrackingModule.forRoot(),
+    LoggerModule.forRoot(loggerConfig()),
+    // Per-IP request budget. A generous default against floods/scrapers;
+    // routes that cost money or reach a human (public forms, AI chat,
+    // emails) set tighter limits with @Throttle. In-memory: limits are
+    // per server instance.
+    ThrottlerModule.forRoot({
+      throttlers: [{ name: 'default', ttl: 60_000, limit: 600 }],
+      errorMessage: 'Too many requests — please slow down and try again shortly.',
+    }),
     ScheduleModule.forRoot(),
+    HealthModule,
     SupabaseModule,
     DbModule,
     JobsModule,
@@ -61,6 +79,13 @@ import { ConnectionHealthInterceptor } from './connections/connection-health.int
     ConnectionsRepositoriesModule,
   ],
   // Records integration failures on the connection's health — see the interceptor.
-  providers: [{ provide: APP_INTERCEPTOR, useClass: ConnectionHealthInterceptor }],
+  providers: [
+    // Reports unexpected (non-HTTP) errors to Sentry, then answers as Nest would.
+    { provide: APP_FILTER, useClass: SentryGlobalFilter },
+    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    // 400 for malformed shared query params (ids, dates, tz, limit).
+    { provide: APP_PIPE, useClass: QueryParamsPipe },
+    { provide: APP_INTERCEPTOR, useClass: ConnectionHealthInterceptor },
+  ],
 })
 export class AppModule {}
