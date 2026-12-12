@@ -88,12 +88,26 @@ export class StripeRepository {
       .maybeSingle()
   }
 
-  listCompleteAccountIds() {
+  /** One page (inclusive `from`..`to` row offsets) of backfilled account ids. */
+  listCompleteAccountIds(from: number, to: number) {
     return this.supabaseService
       .getClient()
       .from('stripe_accounts')
       .select('id')
       .eq('backfill_status', 'complete')
+      .order('id')
+      .range(from, to)
+  }
+
+  /** One page of accounts whose backfill isn't complete (any other status, or none). */
+  listIncompleteAccountIds(from: number, to: number) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_accounts')
+      .select('id')
+      .or('backfill_status.is.null,backfill_status.neq.complete')
+      .order('id')
+      .range(from, to)
   }
 
   upsertCustomers(rows: Record<string, unknown>[]) {

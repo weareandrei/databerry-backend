@@ -1,4 +1,11 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common'
+import {
+  BadGatewayException,
+  BadRequestException,
+  Injectable,
+  Logger,
+} from '@nestjs/common'
+import { JobsService } from '../jobs/jobs.service'
+import { QUEUES, type PeopleSyncJob } from '../jobs/queues'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { ConnectionHealthService } from '../connections/connection-health.service'
 import { ConnectionScopeService } from '../connections/connection-scope'
@@ -17,7 +24,12 @@ type ConnectionPeopleSyncResult = {
 type ProjectPeopleSyncResult = {
   processed: number
   connections: ConnectionPeopleSyncResult[]
+  /** True when the sync outlived the request; it keeps running in the background. */
+  inProgress?: boolean
 }
+
+/** How long `POST /people/sync` waits for its job before answering "still running". */
+const SYNC_NOW_WAIT_MS = 90_000
 
 type UserConnection = {
   id: string
@@ -33,14 +45,6 @@ type UserConnection = {
 export class PeopleSyncService {
   private readonly logger = new Logger(PeopleSyncService.name)
 
-  /**
-   * Projects (`userId:projectId`) with a resync running in this process.
-   * Lets the `GET /people` read report `isResyncing` across polls and
-   * prevents stacking a second concurrent sync for the same project.
-   * In-memory → single-instance only; see `startResyncIfStale`.
-   */
-  private readonly inFlightResyncs = new Set<string>()
-
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly peopleRepository: PeopleRepository,
@@ -48,7 +52,15 @@ export class PeopleSyncService {
     private readonly posthogSync: PosthogSync,
     private readonly health: ConnectionHealthService,
     private readonly scope: ConnectionScopeService,
-  ) {}
+    private readonly jobs: JobsService,
+  ) {
+    // Every project sync runs as a `people-sync` job keyed by user+project:
+    // one at a time per project across all instances, retried on failure,
+    // and not lost on a deploy.
+    jobs.register<PeopleSyncJob>(QUEUES.peopleSync, ({ userId, projectId }) =>
+      this.syncPeopleForProject(userId, projectId),
+    )
+  }
 
   /**
    * Latest `connection_sync_state.last_synced_at` across the project's
@@ -74,60 +86,72 @@ export class PeopleSyncService {
     return latest
   }
 
-  /** True when a background resync is currently running for this project. */
-  isResyncing(userId: string, projectId: string): boolean {
-    return this.inFlightResyncs.has(this.resyncKey(userId, projectId))
+  /** True while a sync for this project is waiting or running. */
+  async isResyncing(userId: string, projectId: string): Promise<boolean> {
+    try {
+      return !!(await this.jobs.pendingJobId(QUEUES.peopleSync, this.resyncKey(userId, projectId)))
+    } catch (err) {
+      this.logger.warn(`Could not read sync state for project ${projectId}: ${errorMessage(err)}`)
+      return false
+    }
   }
 
   /**
    * Auto-resync entry point for the `GET /people` read. If the project's
-   * people data is stale (or never synced) AND no resync is already running,
-   * kick off `syncPeopleForProject` in the BACKGROUND (not awaited) and return
-   * `true`. Returns `true` while an existing resync is in flight, `false` when
-   * the data is fresh / nothing to sync.
+   * people data is stale (or never synced), queue a sync and return `true`.
+   * Also `true` while one is already waiting or running; `false` when the
+   * data is fresh / nothing to sync.
    *
    * The read endpoint returns the CURRENT people immediately alongside this
    * flag; the frontend polls until it flips back to `false`.
-   *
-   * Concurrency: the in-flight guard is in-memory, so it dedupes within one
-   * process. Across multiple instances two resyncs could overlap — harmless,
-   * because the sync itself is idempotent (cursor + unique keys).
    */
   async startResyncIfStale(userId: string, projectId: string): Promise<boolean> {
-    const key = this.resyncKey(userId, projectId)
-    if (this.inFlightResyncs.has(key)) return true
+    if (await this.isResyncing(userId, projectId)) return true
 
     let needsResync: boolean
     try {
       needsResync = await this.projectNeedsResync(userId, projectId)
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err)
-      this.logger.warn(`Could not evaluate resync need for project ${projectId}: ${detail}`)
+      this.logger.warn(`Could not evaluate resync need for project ${projectId}: ${errorMessage(err)}`)
       return false
     }
     if (!needsResync) return false
-    // Re-check after the await — a concurrent request may have started one.
-    if (this.inFlightResyncs.has(key)) return true
 
-    this.inFlightResyncs.add(key)
-    void this.runResyncInBackground(userId, projectId, key)
+    try {
+      await this.jobs.enqueue<PeopleSyncJob>(
+        QUEUES.peopleSync,
+        this.resyncKey(userId, projectId),
+        { userId, projectId },
+      )
+    } catch (err) {
+      this.logger.warn(`Could not queue resync for project ${projectId}: ${errorMessage(err)}`)
+      return false
+    }
     return true
   }
 
-  /** Run the project sync detached from the request, clearing the guard after. */
-  private async runResyncInBackground(
-    userId: string,
-    projectId: string,
-    key: string,
-  ): Promise<void> {
-    try {
-      await this.syncPeopleForProject(userId, projectId)
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err)
-      this.logger.warn(`Background resync failed for project ${projectId}: ${detail}`)
-    } finally {
-      this.inFlightResyncs.delete(key)
-    }
+  /**
+   * "Sync people" button: queue the project's sync (or join the one already
+   * waiting/running) and wait for it, so the caller gets the counts. A sync
+   * that takes longer than the wait keeps going; the answer then says
+   * `inProgress` and the list's polling picks up the result.
+   */
+  async syncNow(userId: string, projectId: string): Promise<ProjectPeopleSyncResult> {
+    if (!this.jobs.durable) return this.syncPeopleForProject(userId, projectId)
+
+    const key = this.resyncKey(userId, projectId)
+    const data: PeopleSyncJob = { userId, projectId }
+    const id =
+      (await this.jobs.pendingJobId(QUEUES.peopleSync, key)) ??
+      (await this.jobs.enqueue(QUEUES.peopleSync, key, data)) ??
+      // Lost a race with another request that just queued it.
+      (await this.jobs.pendingJobId(QUEUES.peopleSync, key))
+    if (!id) throw new BadGatewayException('Could not start the people sync')
+
+    const outcome = await this.jobs.waitFor(QUEUES.peopleSync, id, SYNC_NOW_WAIT_MS)
+    if (outcome.state === 'failed') throw new BadGatewayException(outcome.error)
+    if (outcome.state === 'pending') return { processed: 0, connections: [], inProgress: true }
+    return (outcome.output as ProjectPeopleSyncResult | null) ?? { processed: 0, connections: [] }
   }
 
   /**
@@ -339,3 +363,7 @@ export class PeopleSyncService {
  * this — so normal page loads don't hammer the platforms.
  */
 const RESYNC_STALENESS_MS = 5 * 60 * 1000 // 5 minutes
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}

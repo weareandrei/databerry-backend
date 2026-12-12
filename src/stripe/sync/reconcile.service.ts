@@ -3,10 +3,15 @@ import { Cron } from '@nestjs/schedule'
 import { ConnectionsRepository } from '../../connections/connections.repository'
 import { ConnectionHealthService } from '../../connections/connection-health.service'
 import { CronLockService } from '../../common/cron-lock.service'
+import { JobsService } from '../../jobs/jobs.service'
+import { QUEUES, type StripeAccountJob } from '../../jobs/queues'
 import { StripeRepository } from '../stripe.repository'
 import { ensureSyncedThrough, type StripeSyncRepos } from './ensure-synced.helper'
 
 const RECONCILE_WINDOW_HOURS = 7 * 24
+
+/** Page size when listing accounts (PostgREST caps a read at 1000). */
+const PAGE = 500
 
 @Injectable()
 export class StripeReconcileService {
@@ -17,7 +22,12 @@ export class StripeReconcileService {
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly health: ConnectionHealthService,
     private readonly cronLock: CronLockService,
-  ) {}
+    private readonly jobs: JobsService,
+  ) {
+    jobs.register<StripeAccountJob>(QUEUES.stripeReconcile, ({ accountId }) =>
+      this.reconcileAccount(accountId, { rethrow: true }),
+    )
+  }
 
   private syncRepos(): StripeSyncRepos {
     return {
@@ -28,39 +38,38 @@ export class StripeReconcileService {
   }
 
   /**
-   * Cron: 02:00 UTC daily — well past the 30-min view-sync sweep. Skipped
-   * if the previous sweep is still running (here, or on another instance
-   * once the cron-lock script is applied).
+   * Cron: 02:00 UTC daily — well past the 30-min view-sync sweep. Queues
+   * one `stripe-reconcile` job per backfilled account; the queue runs them
+   * a few at a time, retries failures and survives restarts. The lock only
+   * stops two instances from listing at once (queueing twice is harmless:
+   * a waiting job for an account absorbs the duplicate).
    */
   @Cron('0 0 2 * * *')
   async reconcileAllAccounts(): Promise<void> {
-    await this.cronLock.runExclusive('stripe-reconcile', 6 * 3600, () => this.sweep())
+    await this.cronLock.runExclusive('stripe-reconcile', 30 * 60, () => this.queueAll())
   }
 
-  private async sweep(): Promise<void> {
-    const { data: accounts, error } =
-      await this.stripeRepository.listCompleteAccountIds()
-
-    if (error) {
-      this.logger.error(`  ✗ failed to list accounts: ${error.message}`)
-      return
+  private async queueAll(): Promise<void> {
+    let queued = 0
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await this.stripeRepository.listCompleteAccountIds(from, from + PAGE - 1)
+      if (error) {
+        this.logger.error(`  ✗ failed to list accounts: ${error.message}`)
+        return
+      }
+      for (const { id } of (data ?? []) as { id: string }[]) {
+        await this.jobs.enqueue<StripeAccountJob>(QUEUES.stripeReconcile, id, { accountId: id })
+        queued++
+      }
+      if (!data || data.length < PAGE) break
     }
-
-    if (!accounts || accounts.length === 0) {
-      this.logger.log('  → reconcile: no accounts to sweep')
-      return
-    }
-
-    this.logger.log(
-      `\n  ► reconcileAllAccounts  count=${accounts.length}  window=${RECONCILE_WINDOW_HOURS}h`,
-    )
-
-    for (const a of accounts) {
-      await this.reconcileAccount(a.id as string)
-    }
+    this.logger.log(`  ► reconcile: queued ${queued} account(s)  window=${RECONCILE_WINDOW_HOURS}h`)
   }
 
-  async reconcileAccount(stripeAccountId: string): Promise<void> {
+  async reconcileAccount(
+    stripeAccountId: string,
+    { rethrow = false }: { rethrow?: boolean } = {},
+  ): Promise<void> {
     try {
       const now = Math.floor(Date.now() / 1000)
       const since = now - RECONCILE_WINDOW_HOURS * 3600
@@ -83,6 +92,7 @@ export class StripeReconcileService {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       this.logger.error(`  ✗ reconcile failed for ${stripeAccountId}: ${msg}`)
+      if (rethrow) throw err
     }
   }
 }

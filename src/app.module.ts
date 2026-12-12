@@ -3,6 +3,7 @@ import { APP_INTERCEPTOR } from '@nestjs/core'
 import { ScheduleModule } from '@nestjs/schedule'
 import { SupabaseModule } from './supabase/supabase.module'
 import { DbModule } from './db/db.module'
+import { JobsModule } from './jobs/jobs.module'
 import { ProjectsModule } from './projects/projects.module'
 import { FoldersModule } from './folders/folders.module'
 import { ConnectionsModule } from './connections/connections.module'
@@ -34,6 +35,7 @@ import { ConnectionHealthInterceptor } from './connections/connection-health.int
     ScheduleModule.forRoot(),
     SupabaseModule,
     DbModule,
+    JobsModule,
     ProjectsModule,
     FoldersModule,
     ConnectionsModule,

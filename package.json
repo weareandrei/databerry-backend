@@ -29,6 +29,7 @@
     "cron": "^4.4.0",
     "dotenv": "^17.3.1",
     "drizzle-orm": "^0.45.4",
+    "pg-boss": "12.38.2",
     "postgres": "^3.4.10",
     "reflect-metadata": "^0.2.2",
     "resend": "^6.12.3",
@@ -76,6 +77,12 @@
       "**/*.(t|j)s"
     ],
     "coverageDirectory": "../coverage",
-    "testEnvironment": "node"
+    "testEnvironment": "node",
+    "moduleNameMapper": {
+      "^pg-boss$": "<rootDir>/../test/stubs/pg-boss.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.12"
   }
 }

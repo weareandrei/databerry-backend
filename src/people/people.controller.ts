@@ -49,7 +49,7 @@ export class PeopleController {
     if (!body?.projectId) {
       throw new BadRequestException('projectId is required')
     }
-    return this.peopleSyncService.syncPeopleForProject(req.authUser.id, body.projectId)
+    return this.peopleSyncService.syncNow(req.authUser.id, body.projectId)
   }
 
   /**
@@ -82,7 +82,7 @@ export class PeopleController {
     const shouldAutoResync = autoResync !== 'false'
     const isResyncing = shouldAutoResync
       ? await this.peopleSyncService.startResyncIfStale(req.authUser.id, projectId)
-      : this.peopleSyncService.isResyncing(req.authUser.id, projectId)
+      : await this.peopleSyncService.isResyncing(req.authUser.id, projectId)
 
     const lastSyncedAt = await this.peopleSyncService.getLastSyncedAtForProject(
       req.authUser.id,

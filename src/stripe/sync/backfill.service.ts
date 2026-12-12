@@ -1,5 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common'
+import { Cron } from '@nestjs/schedule'
 import { ConnectionsRepository } from '../../connections/connections.repository'
+import { CronLockService } from '../../common/cron-lock.service'
+import { JobsService } from '../../jobs/jobs.service'
+import { QUEUES, type StripeAccountJob } from '../../jobs/queues'
 import { ConnectionHealthService } from '../../connections/connection-health.service'
 import { StripeRepository } from '../stripe.repository'
 import { StripeApiClient } from '../stripe-api.client'
@@ -26,6 +30,9 @@ const BACKFILL_DAYS = 90
  * on the stale `in_progress` flag.
  */
 const STALE_IN_PROGRESS_MS = 5 * 60_000 // 5 minutes
+
+/** Page size when sweeping `stripe_accounts` (PostgREST caps a read at 1000). */
+const SWEEP_PAGE = 500
 
 /**
  * Determine livemode from a Stripe key/token prefix. Stripe encodes mode in
@@ -58,7 +65,13 @@ export class StripeBackfillService {
     private readonly stripeRepository: StripeRepository,
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly health: ConnectionHealthService,
-  ) {}
+    private readonly jobs: JobsService,
+    private readonly cronLock: CronLockService,
+  ) {
+    jobs.register<StripeAccountJob>(QUEUES.stripeAccountSync, ({ accountId }) =>
+      this.runAccountSync(accountId),
+    )
+  }
 
   private syncRepos(): StripeSyncRepos {
     return {
@@ -158,9 +171,14 @@ export class StripeBackfillService {
    *     (or `'error'` on failure, leaving partial rows in place — re-running
    *     will reach a consistent state thanks to upsert).
    *
-   * Fire-and-forget from the caller — does not block connection creation.
+   * With `exclusive` (the job queue, which guarantees one run per account)
+   * a leftover `in_progress` from a crashed run is taken over at once, and
+   * a failure is rethrown after recording it so the queue retries.
    */
-  async backfillAccount(stripeAccountId: string): Promise<void> {
+  async backfillAccount(
+    stripeAccountId: string,
+    { exclusive = false }: { exclusive?: boolean } = {},
+  ): Promise<void> {
     const { data: existing } =
       await this.stripeRepository.findBackfillStatusAndStartedAt(stripeAccountId)
 
@@ -173,7 +191,7 @@ export class StripeBackfillService {
       this.logger.log(`  → backfill skipped — ${stripeAccountId} already complete`)
       return
     }
-    if (existing.backfill_status === 'in_progress') {
+    if (existing.backfill_status === 'in_progress' && !exclusive) {
       // Reclaim the row if the previous run looks orphaned. Without this, a
       // crash or process restart mid-backfill traps the account forever (the
       // user just sees the picker spinner; we'd see "already in progress" in
@@ -237,6 +255,7 @@ export class StripeBackfillService {
       this.logger.error(`  ✗ backfillAccount FAILED  account=${stripeAccountId}  msg="${msg}"`)
       if (stack) this.logger.error(stack)
       await setBackfillStatus(this.stripeRepository, stripeAccountId, 'error', msg).catch(() => {})
+      if (exclusive) throw err
     }
   }
 
@@ -256,94 +275,117 @@ export class StripeBackfillService {
   }
 
   /**
-   * Kick a fire-and-forget 90-day backfill. Returns immediately — the
-   * actual work runs in the background via `backfillAccount`. Callers
-   * MUST have already (a) upserted the `stripe_accounts` row and
-   * (b) inserted the credential row, otherwise the backfill's
-   * `createStripeApiClientForAccount` lookup will fail to find credentials
-   * and the run will end in `backfill_status='error'`.
+   * Queue the 90-day backfill (or, for an already-backfilled account, the
+   * gap-fill since its last sync). Returns immediately; the job queue runs
+   * it, retries it with backoff and never runs two for one account at once.
+   *
+   * Callers MUST have already (a) upserted the `stripe_accounts` row and
+   * (b) inserted the credential row — the job looks the credentials up.
    */
   kickBackfill(stripeAccountId: string): void {
-    // Fire-and-forget — explicit `void` so eslint/no-floating-promises is happy
-    void this.backfillAccount(stripeAccountId)
+    this.jobs.enqueueDetached<StripeAccountJob>(QUEUES.stripeAccountSync, stripeAccountId, {
+      accountId: stripeAccountId,
+    })
   }
 
   /**
-   * Connection-creation entrypoint. Replaces a bare `kickBackfill` for the
-   * connect path because of the account-dedup bug: when a user connects a
-   * second connection to an already-backfilled `stripe_accounts` row,
-   * `kickBackfill` short-circuits on `backfill_status='complete'` and
-   * pulls nothing — even if the last sync was hours or days ago.
-   *
-   * This method:
-   *   - First-time / previously errored accounts → run a normal 90d backfill.
-   *   - Already-completed accounts → fill the gap from `last_synced_at` to
-   *     now via `ensureSyncedThrough` (charges + subs, full set, since the
-   *     reconnect is a "settle the picture" event for the user).
-   *
-   * Fire-and-forget. Errors are caught + logged; failures don't propagate
-   * to the connection-creation request — the user already has a working
-   * connection, the sync is opportunistic.
+   * Connection-creation entrypoint. A second connection to an account
+   * that's already backfilled must still pull what happened since its last
+   * sync (a plain backfill would short-circuit on `complete`) — the job
+   * handles both cases, see `runAccountSync`.
    */
   kickBackfillOnConnect(stripeAccountId: string): void {
-    void this.runReconnectSync(stripeAccountId)
+    this.kickBackfill(stripeAccountId)
   }
 
-  private async runReconnectSync(stripeAccountId: string): Promise<void> {
-    try {
-      const { data: existing } =
-        await this.stripeRepository.findBackfillStatusAndLastSyncedAt(stripeAccountId)
-
-      if (!existing) {
-        this.logger.warn(
-          `  ⚠ kickBackfillOnConnect: ${stripeAccountId} row missing — caller must upsertAccount first`,
+  /**
+   * Every 6 hours: queue any account whose backfill isn't complete — one
+   * that ran out of retries, was never queued (the enqueue failed), or is
+   * still marked running from before this queue existed. Accounts with a
+   * job already waiting or running, or with no credentials left, are
+   * skipped.
+   */
+  @Cron('0 15 */6 * * *')
+  async retryIncompleteBackfills(): Promise<void> {
+    await this.cronLock.runExclusive('stripe-backfill-sweep', 30 * 60, async () => {
+      let queued = 0
+      for (let from = 0; ; from += SWEEP_PAGE) {
+        const { data, error } = await this.stripeRepository.listIncompleteAccountIds(
+          from,
+          from + SWEEP_PAGE - 1,
         )
-        return
+        if (error) throw new Error(`list incomplete Stripe accounts: ${error.message}`)
+        for (const { id } of (data ?? []) as { id: string }[]) {
+          if (!(await this.hasCredentials(id))) continue
+          if (await this.jobs.pendingJobId(QUEUES.stripeAccountSync, id)) continue
+          this.kickBackfill(id)
+          queued++
+        }
+        if (!data || data.length < SWEEP_PAGE) break
       }
+      if (queued > 0) this.logger.log(`  → queued ${queued} incomplete Stripe backfill(s)`)
+    })
+  }
 
-      // Not finished a first-time backfill yet → use the lifecycle path.
-      if (existing.backfill_status !== 'complete') {
-        await this.backfillAccount(stripeAccountId)
-        return
-      }
+  /** Whether any connection still holds credentials for this account. */
+  private async hasCredentials(stripeAccountId: string): Promise<boolean> {
+    const { data: manual } =
+      await this.connectionsRepository.getManualCredentialByAccount(stripeAccountId)
+    if (manual?.api_key) return true
+    const { data: oauth } =
+      await this.connectionsRepository.getOAuthCredentialByAccount(stripeAccountId)
+    return !!oauth?.access_token
+  }
 
-      // Already complete. Fill any gap since the last sync. Cap at 24h so
-      // a long-stale `last_synced_at` doesn't degrade into a near-full
-      // backfill via the live-sync path; 24h matches what reconcile would
-      // catch anyway, and going further back is a manual-reload concern.
-      const lastSyncedAt = (existing.last_synced_at as string | null) ?? null
-      const now = Math.floor(Date.now() / 1000)
-      const lastSyncedUnix = lastSyncedAt
-        ? Math.floor(Date.parse(lastSyncedAt) / 1000)
-        : 0
-      const since = Math.max(lastSyncedUnix, now - 24 * 3600)
+  /**
+   * The `stripe-account-sync` job. First-time / previously failed accounts
+   * get the 90-day backfill; already-complete ones get a gap-fill since
+   * their last sync. Throws on failure so the queue retries.
+   */
+  private async runAccountSync(stripeAccountId: string): Promise<void> {
+    const { data: existing, error } =
+      await this.stripeRepository.findBackfillStatusAndLastSyncedAt(stripeAccountId)
+    if (error) throw new Error(`stripe_accounts read: ${error.message}`)
 
-      this.logger.log(
-        `\n  ► kickBackfillOnConnect (gap-fill)  account=${stripeAccountId}  since=${new Date(
-          since * 1000,
-        ).toISOString()}`,
-      )
-
-      const result = await ensureSyncedThrough(
-        this.syncRepos(),
-        stripeAccountId,
-        since,
-        now,
-        {
-          includeSubscriptions: true,
-          triggeredBy: 'reconnect',
-        },
-        this.logger,
-      )
-      this.logger.log(
-        `  ✓ kickBackfillOnConnect DONE  account=${stripeAccountId}  charges=${result.chargeCount}  subs=${result.subCount}`,
-      )
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      this.logger.error(
-        `  ✗ kickBackfillOnConnect FAILED  account=${stripeAccountId}  msg="${msg}"`,
-      )
+    if (!existing) {
+      // Account row gone (connection deleted) — nothing to do, don't retry.
+      this.logger.warn(`  ⚠ stripe-account-sync: ${stripeAccountId} row missing — skipping`)
+      return
     }
+    if (!(await this.hasCredentials(stripeAccountId))) {
+      this.logger.warn(`  ⚠ stripe-account-sync: no credentials left for ${stripeAccountId} — skipping`)
+      return
+    }
+
+    // Not finished a first-time backfill yet → use the lifecycle path.
+    if (existing.backfill_status !== 'complete') {
+      await this.backfillAccount(stripeAccountId, { exclusive: true })
+      return
+    }
+
+    // Already complete. Fill any gap since the last sync. Cap at 24h so
+    // a long-stale `last_synced_at` doesn't degrade into a near-full
+    // backfill via the live-sync path; 24h matches what reconcile would
+    // catch anyway, and going further back is a manual-reload concern.
+    const lastSyncedAt = (existing.last_synced_at as string | null) ?? null
+    const now = Math.floor(Date.now() / 1000)
+    const lastSyncedUnix = lastSyncedAt ? Math.floor(Date.parse(lastSyncedAt) / 1000) : 0
+    const since = Math.max(lastSyncedUnix, now - 24 * 3600)
+
+    this.logger.log(
+      `\n  ► stripe gap-fill  account=${stripeAccountId}  since=${new Date(since * 1000).toISOString()}`,
+    )
+    const result = await ensureSyncedThrough(
+      this.syncRepos(),
+      stripeAccountId,
+      since,
+      now,
+      { includeSubscriptions: true, triggeredBy: 'reconnect' },
+      this.logger,
+    )
+    this.logger.log(
+      `  ✓ stripe gap-fill DONE  account=${stripeAccountId}  charges=${result.chargeCount}  subs=${result.subCount}`,
+    )
   }
 
   /**
