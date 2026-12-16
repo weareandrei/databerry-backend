@@ -34,6 +34,7 @@ import {
   fetchSourcesPanel,
   fetchUsersPanel,
 } from './traffic/traffic-panels'
+import { fetchCampaignsPanel, type OverviewCampaignsResponse } from './campaigns/campaigns-panel'
 import { fetchWorkspaceTotals } from './workspace-totals'
 
 // The response / metric types live in `overview-types.ts`; re-exported so
@@ -63,6 +64,7 @@ export type {
  *   - `chart/`      — bucket grid, metric accumulators, response assembly
  *   - `traffic/`    — GA / PostHog fetchers and the panel endpoints
  *   - `revenue/`    — Stripe revenue merged across connections
+ *   - `campaigns/`  — ad spend, visitors and revenue per campaign
  *   - `workspace-totals.ts` — hub-home greeting totals
  */
 @Injectable()
@@ -298,6 +300,18 @@ export class ProjectOverviewService {
     const provider = await this.pickTrafficProvider(userId, projectId)
     if (!provider) return { pages: [], provider: null }
     return fetchPagesPanel(this.deps, provider, dateFrom, dateTo, limit, tz)
+  }
+
+  /** Ad spend, visitors and revenue per campaign — see `fetchCampaignsPanel`. */
+  async fetchCampaigns(
+    userId: string,
+    projectId: string,
+    dateFrom: string,
+    dateTo: string,
+    tz: string = 'UTC',
+  ): Promise<OverviewCampaignsResponse> {
+    this.logger.log(`fetchCampaigns  projectId=${projectId} ${dateFrom}→${dateTo} tz=${tz}`)
+    return fetchCampaignsPanel(this.deps, userId, projectId, dateFrom, dateTo, tz)
   }
 
   async listConversionEvents(

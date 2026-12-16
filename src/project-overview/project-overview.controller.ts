@@ -161,6 +161,18 @@ export class ProjectOverviewController {
     )
   }
 
+  /** Ad spend, visitors and revenue per campaign — the Campaigns widget. */
+  @Get('campaigns')
+  async campaigns(
+    @Query('projectId') projectId: string,
+    @Query('dateFrom') dateFrom: string,
+    @Query('dateTo') dateTo: string,
+    @Query('tz') tz: string | undefined,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.service.fetchCampaigns(req.authUser.id, projectId, dateFrom, dateTo, tz ?? 'UTC')
+  }
+
   @Get('conversion-events')
   async conversionEvents(
     @Query('connectionId') connectionId: string,

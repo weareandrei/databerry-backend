@@ -30,9 +30,33 @@ export interface GACountryRow {
   visitors: number
 }
 
+/** One campaign's row; `id` / `name` may be GA's `(not set)`. */
+export interface GACampaignRow {
+  id: string
+  name: string
+}
+
+export interface GACampaignCosts {
+  rows: (GACampaignRow & { cost: number; clicks: number })[]
+  /** ISO code (upper-case) the costs are in — the requested one, or the property's. */
+  currency: string | null
+  /** The connected Google user isn't allowed to see cost data in this property. */
+  restricted: boolean
+}
+
 type ReportRow = {
   dimensionValues?: { value: string }[]
   metricValues?: { value: string }[]
+}
+
+type Report = {
+  rows?: ReportRow[]
+  metadata?: {
+    currencyCode?: string
+    schemaRestrictionResponse?: {
+      activeMetricRestrictions?: { restrictedMetricTypes?: string[] }[]
+    }
+  }
 }
 
 function isServiceDisabledBody(body: string): boolean {
@@ -56,7 +80,7 @@ export class GoogleAnalyticsDataClient {
   async runReport(
     propertyId: string,
     body: Record<string, unknown>,
-  ): Promise<{ rows?: ReportRow[] }> {
+  ): Promise<Report> {
     const res = await fetch(`${DATA_BASE}/properties/${propertyId}:runReport`, {
       method: 'POST',
       headers: {
@@ -66,7 +90,7 @@ export class GoogleAnalyticsDataClient {
       body: JSON.stringify(body),
     })
     if (!res.ok) await this.throwForResponse(res, 'GA Data API error')
-    return (await res.json()) as { rows?: ReportRow[] }
+    return (await res.json()) as Report
   }
 
   async runRealtimeReport(
@@ -185,6 +209,71 @@ export class GoogleAnalyticsDataClient {
         visitors: parseInt(row.metricValues![0].value, 10) || 0,
       }))
       .filter(row => /^[A-Z]{2}$/.test(row.countryCode))
+  }
+
+  /**
+   * Ad spend and clicks per campaign. Filled by Google itself when the
+   * property is linked to a Google Ads account (GA Admin → Google Ads
+   * links), plus any cost data the user imports into GA; empty otherwise.
+   * GA converts the costs to `currency` when one is given.
+   */
+  async fetchCampaignCosts(
+    propertyId: string,
+    dateFrom: string,
+    dateTo: string,
+    currency: string | null,
+  ): Promise<GACampaignCosts> {
+    const data = await this.runReport(propertyId, {
+      dateRanges: [{ startDate: dateFrom, endDate: dateTo }],
+      dimensions: [{ name: 'sessionCampaignId' }, { name: 'sessionCampaignName' }],
+      metrics: [{ name: 'advertiserAdCost' }, { name: 'advertiserAdClicks' }],
+      orderBys: [{ metric: { metricName: 'advertiserAdCost' }, desc: true }],
+      ...(currency ? { currencyCode: currency.toUpperCase() } : {}),
+      limit: 10000,
+    })
+    return {
+      rows: (data.rows ?? [])
+        .map(row => ({
+          id: row.dimensionValues?.[0]?.value ?? '',
+          name: row.dimensionValues?.[1]?.value ?? '',
+          cost: parseFloat(row.metricValues?.[0]?.value ?? '0') || 0,
+          clicks: parseInt(row.metricValues?.[1]?.value ?? '0', 10) || 0,
+        }))
+        // Every campaign with a session comes back; only ads have cost/clicks.
+        .filter(row => row.cost > 0 || row.clicks > 0),
+      currency: data.metadata?.currencyCode?.toUpperCase() ?? null,
+      restricted:
+        data.metadata?.schemaRestrictionResponse?.activeMetricRestrictions?.some(r =>
+          r.restrictedMetricTypes?.includes('COST_DATA'),
+        ) ?? false,
+    }
+  }
+
+  /** Visitors per campaign, without GA's `(direct)` / `(organic)` / `(not set)` groups. */
+  async fetchCampaignVisitors(
+    propertyId: string,
+    dateFrom: string,
+    dateTo: string,
+  ): Promise<(GACampaignRow & { medium: string; visitors: number })[]> {
+    const data = await this.runReport(propertyId, {
+      dateRanges: [{ startDate: dateFrom, endDate: dateTo }],
+      dimensions: [
+        { name: 'sessionCampaignId' },
+        { name: 'sessionCampaignName' },
+        { name: 'sessionMedium' },
+      ],
+      metrics: [{ name: 'totalUsers' }],
+      orderBys: [{ metric: { metricName: 'totalUsers' }, desc: true }],
+      limit: 10000,
+    })
+    return (data.rows ?? [])
+      .map(row => ({
+        id: row.dimensionValues?.[0]?.value ?? '',
+        name: row.dimensionValues?.[1]?.value ?? '',
+        medium: row.dimensionValues?.[2]?.value ?? '',
+        visitors: parseInt(row.metricValues?.[0]?.value ?? '0', 10) || 0,
+      }))
+      .filter(row => row.name !== '' && !row.name.startsWith('('))
   }
 
   async fetchMetricByBucket(

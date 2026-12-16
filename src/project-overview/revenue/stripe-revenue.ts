@@ -157,44 +157,7 @@ async function collectStripeRevenue(
   tz: string,
   failureSuffix: string,
 ): Promise<{ currency: string | null; accepted: RevenueBuckets['buckets'][] }> {
-  const warnFailed = (connectionId: unknown, err: unknown) =>
-    deps.logger.warn(
-      `Stripe connection ${String(connectionId)} failed${failureSuffix}: ${String(err)}`,
-    )
-
-  const resolved = await Promise.all(
-    conns.map(async c => {
-      try {
-        const accountId = await getStripeAccountIdForConnection(
-          deps.connectionsRepository,
-          c.id as string,
-        )
-        if (!accountId) return null
-
-        const productFilter = await getConnectionProductFilter(
-          deps.connectionsRepository,
-          c.id as string,
-        )
-        return { connectionId: c.id as string, accountId, productFilter }
-      } catch (err) {
-        warnFailed(c.id, err)
-        return null
-      }
-    }),
-  )
-
-  const accountsCoveredUnfiltered = new Set<string>()
-  const selected: { connectionId: string; accountId: string; productFilter: string[] }[] = []
-  for (const r of resolved) {
-    if (!r) continue
-    if (r.productFilter.length === 0) {
-      // Unfiltered = "all products". Avoid double-counting if two
-      // unfiltered connections cover the same account.
-      if (accountsCoveredUnfiltered.has(r.accountId)) continue
-      accountsCoveredUnfiltered.add(r.accountId)
-    }
-    selected.push(r)
-  }
+  const { selected } = await selectStripeAccounts(deps, conns, failureSuffix)
 
   const fetched = await Promise.all(
     selected.map(async ({ connectionId, accountId, productFilter }) => {
@@ -210,7 +173,7 @@ async function collectStripeRevenue(
         )
         return { connectionId, res }
       } catch (err) {
-        warnFailed(connectionId, err)
+        warnStripeFailed(deps.logger, connectionId, failureSuffix, err)
         return null
       }
     }),
@@ -227,4 +190,63 @@ async function collectStripeRevenue(
     accepted.push(f.res.buckets)
   }
   return { currency, accepted }
+}
+
+export interface SelectedStripeAccount {
+  connectionId: string
+  accountId: string
+  productFilter: string[]
+}
+
+function warnStripeFailed(logger: Logger, connectionId: unknown, suffix: string, err: unknown) {
+  logger.warn(`Stripe connection ${String(connectionId)} failed${suffix}: ${String(err)}`)
+}
+
+/**
+ * Which stored Stripe accounts to read for these connections, and with which
+ * product filter. Unfiltered connections to the same account count once;
+ * filtered ones always contribute. `failed` = connections that couldn't be
+ * resolved (logged and left out).
+ */
+export async function selectStripeAccounts(
+  deps: Pick<OverviewDeps, 'connectionsRepository' | 'logger'>,
+  conns: { id: unknown }[],
+  failureSuffix = '',
+): Promise<{ selected: SelectedStripeAccount[]; failed: number }> {
+  let failed = 0
+  const resolved = await Promise.all(
+    conns.map(async (c): Promise<SelectedStripeAccount | null> => {
+      try {
+        const connectionId = c.id as string
+        const accountId = await getStripeAccountIdForConnection(
+          deps.connectionsRepository,
+          connectionId,
+        )
+        if (!accountId) return null
+        const productFilter = await getConnectionProductFilter(
+          deps.connectionsRepository,
+          connectionId,
+        )
+        return { connectionId, accountId, productFilter }
+      } catch (err) {
+        failed++
+        warnStripeFailed(deps.logger, c.id, failureSuffix, err)
+        return null
+      }
+    }),
+  )
+
+  const accountsCoveredUnfiltered = new Set<string>()
+  const selected: SelectedStripeAccount[] = []
+  for (const r of resolved) {
+    if (!r) continue
+    if (r.productFilter.length === 0) {
+      // Unfiltered = "all products". Avoid double-counting if two
+      // unfiltered connections cover the same account.
+      if (accountsCoveredUnfiltered.has(r.accountId)) continue
+      accountsCoveredUnfiltered.add(r.accountId)
+    }
+    selected.push(r)
+  }
+  return { selected, failed }
 }
