@@ -453,7 +453,9 @@ export class PosthogViewsService {
       return { steps: [] }
     }
 
-    return fetchPosthogFunnel(client, steps, window, from, to, this.logger, tzLit)
+    return this.tracked(connectionId, () =>
+      fetchPosthogFunnel(client, steps, window, from, to, this.logger, tzLit),
+    )
   }
 
   /**

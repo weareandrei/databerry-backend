@@ -112,8 +112,9 @@ export async function fetchPosthogFunnel(
   try {
     json = (await client.queryHogql(query, values)) as { results?: [number, number][] }
   } catch (err) {
+    // Never an empty funnel: "PostHog is down" is not "nobody did this".
     logger.error(`PostHog funnel query failed: ${String(err)}`)
-    return { steps: [] }
+    throw err
   }
 
   // `results` is a histogram of *deepest step reached*. Bucket into a fixed
