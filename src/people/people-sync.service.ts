@@ -64,8 +64,9 @@ export class PeopleSyncService {
 
   /**
    * Latest `connection_sync_state.last_synced_at` across the project's
-   * people-source connections. Used by the sidebar project selector's
-   * "Last synced … ago" line — null when nothing has synced yet.
+   * people-source connections — the People page's "User list updated … ago".
+   * Says nothing about charts / totals, which are fetched live. Null when
+   * nothing has synced yet.
    */
   async getLastSyncedAtForProject(
     userId: string,
