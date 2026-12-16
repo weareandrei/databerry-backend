@@ -5,10 +5,12 @@ import { IntegrationReauthRequiredException } from '../../common/integration-err
 import { GoogleAnalyticsOAuthService } from '../connection/oauth'
 import {
   listSites,
-  queryTopSearches,
+  querySearches,
+  querySearchTotals,
   SearchConsoleError,
   type SearchConsoleSite,
   type SearchQueryRow,
+  type SearchTotals,
 } from './search-console.client'
 import { hostOf, pickSite } from './site-match'
 
@@ -37,6 +39,14 @@ export interface TopSearchesResponse {
   /** The project's website host, for "add <host> to Search Console". */
   websiteHost: string | null
   rows: SearchQueryRow[]
+  /** How many searches Google named — `rows` may be cut to the limit. */
+  queryCount: number
+  totals: SearchTotals | null
+  /**
+   * Part of `totals` that belongs to searches Google won't name (too rare,
+   * for privacy). Null when we can't tell.
+   */
+  hidden: { clicks: number; impressions: number } | null
 }
 
 const SITES_TTL_MS = 10 * 60 * 1000
@@ -61,7 +71,14 @@ export class SearchConsoleService {
   ): Promise<TopSearchesResponse> {
     const { data: project } = await this.projects.findWebsiteUrl(projectId, userId)
     const websiteUrl = (project?.website_url as string | null | undefined) ?? null
-    const base = { websiteHost: websiteUrl ? hostOf(websiteUrl) : null, siteUrl: null, rows: [] }
+    const base = {
+      websiteHost: websiteUrl ? hostOf(websiteUrl) : null,
+      siteUrl: null,
+      rows: [],
+      queryCount: 0,
+      totals: null,
+      hidden: null,
+    }
 
     // The project's own Google connection first, then a Common one.
     const candidates = await this.scope.resolveProjectConnections(userId, projectId, 'list')
@@ -86,8 +103,20 @@ export class SearchConsoleService {
       const site = pickSite(sites, websiteUrl)
       if (!site) return { ...base, status: 'no_site', connectionId }
 
-      const rows = await queryTopSearches(token, site.siteUrl, dateFrom, dateTo, limit)
-      return { ...base, status: 'ok', connectionId, siteUrl: site.siteUrl, rows }
+      const [searches, totals] = await Promise.all([
+        querySearches(token, site.siteUrl, dateFrom, dateTo),
+        querySearchTotals(token, site.siteUrl, dateFrom, dateTo),
+      ])
+      return {
+        ...base,
+        status: 'ok',
+        connectionId,
+        siteUrl: site.siteUrl,
+        rows: searches.rows.slice(0, limit),
+        queryCount: searches.rows.length,
+        totals,
+        hidden: searches.complete ? hiddenPart(totals, searches.rows) : null,
+      }
     } catch (err) {
       if (err instanceof SearchConsoleError && err.kind !== 'other') {
         if (err.kind === 'api_disabled') {
@@ -110,5 +139,20 @@ export class SearchConsoleService {
     const sites = await listSites(token)
     this.sitesCache.set(connectionId, { at: Date.now(), sites })
     return sites
+  }
+}
+
+/** What the totals count that no named search accounts for. */
+export function hiddenPart(
+  totals: Pick<SearchTotals, 'clicks' | 'impressions'>,
+  rows: Pick<SearchQueryRow, 'clicks' | 'impressions'>[],
+): { clicks: number; impressions: number } {
+  const named = rows.reduce(
+    (acc, r) => ({ clicks: acc.clicks + r.clicks, impressions: acc.impressions + r.impressions }),
+    { clicks: 0, impressions: 0 },
+  )
+  return {
+    clicks: Math.max(0, totals.clicks - named.clicks),
+    impressions: Math.max(0, totals.impressions - named.impressions),
   }
 }

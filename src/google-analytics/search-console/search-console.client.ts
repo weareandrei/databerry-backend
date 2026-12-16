@@ -80,31 +80,102 @@ export async function listSites(token: string): Promise<SearchConsoleSite[]> {
   return body.siteEntry ?? []
 }
 
-export async function queryTopSearches(
+/** Most queries fetched per request. Beyond this, `complete` is false. */
+const MAX_QUERIES = 5000
+
+interface AnalyticsRow {
+  keys: string[]
+  clicks: number
+  impressions: number
+  ctr: number
+  position: number
+}
+
+interface AnalyticsResponse {
+  rows?: AnalyticsRow[]
+  metadata?: { first_incomplete_date?: string; firstIncompleteDate?: string }
+}
+
+function queryAnalytics(token: string, siteUrl: string, body: Record<string, unknown>) {
+  return call<AnalyticsResponse>(
+    token,
+    `/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`,
+    // 'all' includes the last ~2 days Google hasn't finalised yet.
+    { method: 'POST', body: JSON.stringify({ ...body, dataState: 'all' }) },
+  )
+}
+
+/**
+ * Every search Google names for the period, most shown first — the number the
+ * list displays. (Google itself sorts by clicks and breaks ties arbitrarily,
+ * which looks random on a site with few clicks.)
+ */
+export async function querySearches(
   token: string,
   siteUrl: string,
   startDate: string,
   endDate: string,
-  rowLimit: number,
-): Promise<SearchQueryRow[]> {
-  const body = await call<{
-    rows?: { keys: string[]; clicks: number; impressions: number; ctr: number; position: number }[]
-  }>(token, `/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`, {
-    method: 'POST',
-    body: JSON.stringify({
-      startDate,
-      endDate,
-      dimensions: ['query'],
-      rowLimit,
-      // Include the last ~2 days Google hasn't finalised yet.
-      dataState: 'all',
-    }),
+): Promise<{ rows: SearchQueryRow[]; complete: boolean }> {
+  const body = await queryAnalytics(token, siteUrl, {
+    startDate,
+    endDate,
+    dimensions: ['query'],
+    rowLimit: MAX_QUERIES,
   })
-  return (body.rows ?? []).map(r => ({
-    query: r.keys[0] ?? '',
-    clicks: r.clicks,
-    impressions: r.impressions,
-    ctr: r.ctr,
-    position: r.position,
-  }))
+  const rows = (body.rows ?? [])
+    .map(r => ({
+      query: r.keys[0] ?? '',
+      clicks: r.clicks,
+      impressions: r.impressions,
+      ctr: r.ctr,
+      position: r.position,
+    }))
+    .sort(
+      (a, b) =>
+        b.impressions - a.impressions || b.clicks - a.clicks || a.position - b.position,
+    )
+  return { rows, complete: rows.length < MAX_QUERIES }
+}
+
+export interface SearchTotals {
+  clicks: number
+  impressions: number
+  /** Average position over every time the site was shown; null when it never was. */
+  position: number | null
+  /** First day (YYYY-MM-DD) Google is still counting; null when all are final. */
+  incompleteFrom: string | null
+}
+
+/**
+ * The period's real totals — including the rare searches Google counts but
+ * never names. Asked per day, because only then does Google say which days
+ * are still incomplete.
+ */
+export async function querySearchTotals(
+  token: string,
+  siteUrl: string,
+  startDate: string,
+  endDate: string,
+): Promise<SearchTotals> {
+  const body = await queryAnalytics(token, siteUrl, {
+    startDate,
+    endDate,
+    dimensions: ['date'],
+    rowLimit: 1000,
+  })
+  let clicks = 0
+  let impressions = 0
+  let weighted = 0
+  for (const r of body.rows ?? []) {
+    clicks += r.clicks
+    impressions += r.impressions
+    weighted += r.position * r.impressions
+  }
+  return {
+    clicks,
+    impressions,
+    position: impressions > 0 ? weighted / impressions : null,
+    incompleteFrom:
+      body.metadata?.first_incomplete_date ?? body.metadata?.firstIncompleteDate ?? null,
+  }
 }

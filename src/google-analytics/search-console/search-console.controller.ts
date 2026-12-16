@@ -10,7 +10,7 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/
 export class SearchConsoleController {
   constructor(private readonly service: SearchConsoleService) {}
 
-  /** What people searched on Google before landing on the project's site. */
+  /** Google searches the project's site showed up for, with clicks and position. */
   @Get('top-searches')
   topSearches(
     @Query('projectId') projectId: string,
