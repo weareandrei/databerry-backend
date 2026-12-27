@@ -1,5 +1,5 @@
 import type { Logger } from '@nestjs/common'
-import type { StripeApiClient } from '../stripe-api.client'
+import { StripePermissionError, type StripeApiClient } from '../stripe-api.client'
 import type {
   StripeChargeRow,
   StripeCheckoutLineRow,
@@ -49,11 +49,16 @@ export interface ResolvedLineItem {
  *      in unfiltered totals only).
  *
  * Pure data — no DB writes here. Caller handles upsert.
+ *
+ * `denied` collects the resources the key may not read (a restricted key
+ * made per our setup steps has no Invoices / Checkout access). Once one is
+ * denied, later charges skip it instead of making a call that can only fail.
  */
 export async function resolveChargeLineItems(
   client: StripeApiClient,
   charge: StripeChargeRow,
   logger?: Logger,
+  denied: Set<string> = new Set(),
 ): Promise<ResolvedLineItem[]> {
   // Cases 1+2+3 all converge on "we have an invoice ID, fetch its lines".
   // Resolve which case we're in, find the invoice ID, then go fetch.
@@ -70,7 +75,7 @@ export async function resolveChargeLineItems(
       invoiceId = charge.invoice
       source = 'fetched'
     }
-  } else if (charge.payment_intent) {
+  } else if (charge.payment_intent && !denied.has('invoice_payments')) {
     // Case 3: charge has a PaymentIntent but no invoice link — typical for
     // every invoiced charge in current Stripe API versions. Look up the
     // bridging `invoice_payment`.
@@ -86,6 +91,7 @@ export async function resolveChargeLineItems(
         source = 'via-payment'
       }
     } catch (err) {
+      noteDenied(denied, err)
       logger?.warn(
         `  ⚠ Failed to look up invoice_payment for PI ${charge.payment_intent}: ${String(err)}`,
       )
@@ -95,11 +101,13 @@ export async function resolveChargeLineItems(
   if (invoiceId) {
     let invoice: StripeInvoiceRow | null = inlineInvoice
     if (!invoice) {
+      if (denied.has('invoices')) return []
       try {
         invoice = (await client.get(`invoices/${invoiceId}`, {
           'expand[]': 'lines.data.price',
         })) as unknown as StripeInvoiceRow
       } catch (err) {
+        noteDenied(denied, err)
         logger?.warn(`  ⚠ Failed to fetch invoice ${invoiceId}: ${String(err)}`)
         return []
       }
@@ -125,7 +133,7 @@ export async function resolveChargeLineItems(
 
   // Case 4: PaymentIntent without an invoice_payment match → Checkout
   // Session lookup (one-time non-subscription Checkout flow).
-  if (charge.payment_intent) {
+  if (charge.payment_intent && !denied.has('checkout')) {
     try {
       const sessions = (await client.get('checkout/sessions', {
         payment_intent: charge.payment_intent,
@@ -145,6 +153,7 @@ export async function resolveChargeLineItems(
         `    resolveLineItems  charge=${charge.id}  source=checkout-session  no-session-found`,
       )
     } catch (err) {
+      noteDenied(denied, err)
       logger?.warn(
         `  ⚠ Failed to fetch checkout session for PI ${charge.payment_intent}: ${String(err)}`,
       )
@@ -156,6 +165,10 @@ export async function resolveChargeLineItems(
     `    resolveLineItems  charge=${charge.id}  source=unattributed  pi=${charge.payment_intent ?? '<none>'}`,
   )
   return []
+}
+
+function noteDenied(denied: Set<string>, err: unknown): void {
+  if (err instanceof StripePermissionError) denied.add(err.resource)
 }
 
 function mapInvoiceLines(lines: StripeInvoiceLineRow[]): ResolvedLineItem[] {

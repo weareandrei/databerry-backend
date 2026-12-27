@@ -66,7 +66,8 @@ response size stay bounded, whatever the account size.
   ClickHouse should prune on `toDate(toTimeZone(timestamp, tz))` already,
   because both functions are monotonic. If query profiling shows full
   scans, this extra predicate guarantees partition pruning.
-- **Watch the query cost PostHog reports.** Log slow queries and back off
-  on the retry or rate-limit responses from PostHog's query API. Use
+- **Watch the query cost PostHog reports.** Log slow queries. (Built: every
+  request times out — 60 s for HogQL — and a 429 / 502-504 is retried once
+  after at most 5 s; see `PosthogApiClient.requestJson`.) Use
   async queries (`refresh: 'async'`) for the heaviest breakdowns, such as
   sources by hour over a month.

@@ -157,6 +157,38 @@ export class StripeRepository {
       .range(page.from, page.to)
   }
 
+  /** With the dates needed to look back in time. Paged. */
+  findSubscriptionsByStatus(
+    stripeAccountId: string,
+    statuses: string[],
+    page: { from: number; to: number },
+  ) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_subscriptions')
+      .select('id, status, monthly_amount_cents, currency, items, created, canceled_at')
+      .eq('stripe_account_id', stripeAccountId)
+      .in('status', statuses)
+      .order('id', { ascending: true })
+      .range(page.from, page.to)
+  }
+
+  /** Same columns as `findSubscriptionsByStatus`. Paged. */
+  findSubscriptionsCancelledSince(
+    stripeAccountId: string,
+    sinceISO: string,
+    page: { from: number; to: number },
+  ) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_subscriptions')
+      .select('id, status, monthly_amount_cents, currency, items, created, canceled_at')
+      .eq('stripe_account_id', stripeAccountId)
+      .gte('canceled_at', sinceISO)
+      .order('id', { ascending: true })
+      .range(page.from, page.to)
+  }
+
   countActiveSubscriptions(stripeAccountId: string, statuses: string[]) {
     return this.supabaseService
       .getClient()
@@ -208,6 +240,37 @@ export class StripeRepository {
       .upsert(row, { onConflict: 'id' })
   }
 
+  /** One page of charges (≤100) in one round-trip. */
+  upsertCharges(rows: Record<string, unknown>[]) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_charges')
+      .upsert(rows, { onConflict: 'id' })
+  }
+
+  /**
+   * Line-item rows of these charges (only `charge_id`). Callers pass one
+   * page of ≤100 ids, so the `in` list fits the URL and the result
+   * (a few rows per charge) stays far under the 1,000-row cap.
+   */
+  findLineItemChargeIds(chargeIds: string[]) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_line_items')
+      .select('charge_id')
+      .in('charge_id', chargeIds)
+  }
+
+  /** Resources the account's key can't read (scripts/2026-12-stripe-missing-permissions.sql). */
+  findMissingPermissions(id: string) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_accounts')
+      .select('missing_permissions')
+      .eq('id', id)
+      .maybeSingle()
+  }
+
   // ── Revenue reads ────────────────────────────────────────────────────────
   // Every query below feeds a total or a chart bucket, so each takes a
   // `page` and orders by primary key: callers MUST loop with
@@ -254,6 +317,46 @@ export class StripeRepository {
       .eq('stripe_charges.status', 'succeeded')
       .gte('stripe_charges.created', fromISO)
       .lt('stripe_charges.created', toExclusiveISO)
+      .order('id', { ascending: true })
+      .range(page.from, page.to)
+  }
+
+  /** Which of these customers had already paid before `beforeISO`. Paged. */
+  findEarlierPayers(
+    stripeAccountId: string,
+    customerIds: string[],
+    beforeISO: string,
+    page: { from: number; to: number },
+  ) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_charges')
+      .select('id, customer_id')
+      .eq('stripe_account_id', stripeAccountId)
+      .eq('status', 'succeeded')
+      .in('customer_id', customerIds)
+      .lt('created', beforeISO)
+      .order('id', { ascending: true })
+      .range(page.from, page.to)
+  }
+
+  /** `findEarlierPayers` for a connection that only tracks some products. Paged. */
+  findEarlierPayersOfProducts(
+    stripeAccountId: string,
+    productIds: string[],
+    customerIds: string[],
+    beforeISO: string,
+    page: { from: number; to: number },
+  ) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_line_items')
+      .select('id, stripe_charges!inner(customer_id, created, status)')
+      .eq('stripe_account_id', stripeAccountId)
+      .in('product_id', productIds)
+      .eq('stripe_charges.status', 'succeeded')
+      .in('stripe_charges.customer_id', customerIds)
+      .lt('stripe_charges.created', beforeISO)
       .order('id', { ascending: true })
       .range(page.from, page.to)
   }

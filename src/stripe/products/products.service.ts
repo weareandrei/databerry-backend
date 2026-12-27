@@ -3,6 +3,7 @@ import {
   ConnectionsRepository,
   stripeCredentialTableForType,
 } from '../../connections/connections.repository'
+import { isMissingColumnError } from '../../common/schema-compat'
 import { StripeRepository } from '../stripe.repository'
 
 export interface StripeProductOption {
@@ -18,6 +19,12 @@ export interface ProductsForConnectionResult {
   backfillStatus: 'pending' | 'in_progress' | 'complete' | 'error' | null
   backfillError: string | null
   stripeAccountId: string | null
+  /**
+   * Stripe resources the key can't read ('products', 'customers',
+   * 'subscriptions', 'invoices', 'invoice_payments', 'checkout'). Product
+   * filters need 'invoices' / 'checkout' to attribute payments.
+   */
+  missingPermissions: string[]
 }
 
 export interface StripeAccountStatus {
@@ -26,6 +33,8 @@ export interface StripeAccountStatus {
   backfilledThrough: string | null
   lastSyncedAt: string | null
   backfillError: string | null
+  /** See `ProductsForConnectionResult.missingPermissions`. */
+  missingPermissions: string[]
 }
 
 @Injectable()
@@ -58,12 +67,14 @@ export class StripeProductsService {
         backfillStatus: null,
         backfillError: null,
         stripeAccountId: null,
+        missingPermissions: [],
       }
     }
 
-    const [productsRes, accountRes] = await Promise.all([
+    const [productsRes, accountRes, missingPermissions] = await Promise.all([
       this.stripeRepository.findProductsByAccount(stripeAccountId),
       this.stripeRepository.findBackfillInfo(stripeAccountId),
+      this.missingPermissions(stripeAccountId),
     ])
 
     if (productsRes.error) throw new Error(`stripe_products read: ${productsRes.error.message}`)
@@ -85,6 +96,7 @@ export class StripeProductsService {
       backfillStatus,
       backfillError,
       stripeAccountId,
+      missingPermissions,
     }
   }
 
@@ -157,7 +169,20 @@ export class StripeProductsService {
       backfilledThrough: (data.backfilled_through as string | null) ?? null,
       lastSyncedAt: (data.last_synced_at as string | null) ?? null,
       backfillError: (data.backfill_error as string | null) ?? null,
+      missingPermissions: await this.missingPermissions(stripeAccountId),
     }
+  }
+
+  /** `stripe_accounts.missing_permissions`; [] when unknown or the column isn't there yet. */
+  private async missingPermissions(stripeAccountId: string): Promise<string[]> {
+    const { data, error } = await this.stripeRepository.findMissingPermissions(stripeAccountId)
+    if (error) {
+      if (!isMissingColumnError(error)) {
+        this.logger.warn(`stripe_accounts missing_permissions read failed: ${error.message}`)
+      }
+      return []
+    }
+    return (data?.missing_permissions as string[] | null) ?? []
   }
 
   private async getCredentialForConnection(

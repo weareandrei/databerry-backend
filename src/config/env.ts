@@ -41,8 +41,6 @@ const core = z.object({
 const FEATURES: Record<string, string[]> = {
   'Direct Postgres (activity timeline, durable job queue)': ['DATABASE_URL'],
   'Browser access from the web app (CORS) and OAuth redirects': ['FRONTEND_URL'],
-  'Stripe connections (OAuth)': ['STRIPE_CLIENT_ID', 'STRIPE_SECRET_KEY'],
-  'Stripe Connect webhooks': ['STRIPE_WEBHOOK_SECRET'],
   'Databerry billing (subscriptions)': ['STRIPE_SECRET_KEY', 'STRIPE_BILLING_WEBHOOK_SECRET'],
   'Google Analytics + Search Console connections': ['GA_CLIENT_ID', 'GA_CLIENT_SECRET'],
   'Calendly connections': ['CALENDLY_CLIENT_ID', 'CALENDLY_CLIENT_SECRET'],

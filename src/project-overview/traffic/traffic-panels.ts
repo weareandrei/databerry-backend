@@ -1,8 +1,7 @@
-import { fetchPosthogSourcesByBucket } from '../../posthog/views/live/sources'
+import { fetchPosthogSourcesTotals } from '../../posthog/views/live/sources'
 import { fetchPosthogUsersList } from '../../posthog/views/live/users'
 import { fetchPosthogCountriesList } from '../../posthog/views/live/countries'
 import { fetchPosthogPagesList } from '../../posthog/views/live/pages'
-import type { BucketGranularity } from '../../google-analytics/google-analytics-data.client'
 import { normalizeSource } from '../source-normalization'
 import type {
   OverviewCountriesResponse,
@@ -33,26 +32,21 @@ export async function fetchSourcesPanel(
   limit: number,
   tz: string,
 ): Promise<OverviewSourcesResponse> {
-  // Reuse the per-bucket fetchers; aggregate across buckets to a single source list.
-  const gran: BucketGranularity = 'daily'
   const res = await callProvider(deps, provider.connectionId, async () => {
     if (provider.type === 'google_analytics') {
+      // Once per user over the whole range, like PostHog below.
       const { client, propertyId } = await gaClientFor(deps.gaOAuthService, provider.connectionId)
-      return client.fetchSourcesByBucket(propertyId, dateFrom, dateTo, gran)
+      return client.fetchSourcesTotals(propertyId, dateFrom, dateTo)
     }
-    // 'visitors' + the user's tz. The tz used to be omitted
-    // (defaulted to UTC) while the CHART bucketed in the
-    // user's tz — so the panel and chart could disagree on
-    // which events belong to "today" and their totals never
-    // reconciled near midnight-adjacent hours.
-    return fetchPosthogSourcesByBucket(
+    // Unique visitors per source over the whole range, in the user's tz
+    // (same day boundaries as the chart). Deduped once across the range —
+    // summing per-day unique counts counted returning visitors once per day.
+    return fetchPosthogSourcesTotals(
       await requirePosthog(deps.posthogCredentialsService, provider.connectionId),
       dateFrom,
       dateTo,
-      gran,
       deps.logger,
       tz,
-      'visitors',
     )
   })
   if (!res.ok) {

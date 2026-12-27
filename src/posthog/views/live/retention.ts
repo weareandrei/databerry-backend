@@ -107,7 +107,12 @@ export function buildRetentionHogql(
   // because HogQL's `WITH` support is patchy; inlined subqueries are the
   // safest cross-version pattern. Same trick `sources.ts` uses elsewhere.
   const diffUnit = period === 'week' ? 'week' : 'day'
-  const returnsQuery = `SELECT c.cohort_start AS cohort_start, dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) AS period_offset, count(DISTINCT e.person_id) AS retained FROM events AS e INNER JOIN (${cohortQuery}) AS c ON e.person_id = c.person_id WHERE e.event = {returnEvent} AND ${tzDateE} >= c.cohort_start AND ${tzDateE} <= toDate({dateTo}) AND dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) >= 0 AND dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) < ${retentionPeriods} GROUP BY cohort_start, period_offset ORDER BY cohort_start DESC, period_offset LIMIT ${HOGQL_MAX_GROUP_ROWS}`
+  //
+  // The constant lower bound on `e` (same as the cohort window's) is what
+  // keeps this bounded: `>= c.cohort_start` alone only applies after the
+  // join, so every `returnEvent` ever recorded was read first — on a big
+  // project with the default `$pageview`, its whole history.
+  const returnsQuery = `SELECT c.cohort_start AS cohort_start, dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) AS period_offset, count(DISTINCT e.person_id) AS retained FROM events AS e INNER JOIN (${cohortQuery}) AS c ON e.person_id = c.person_id WHERE e.event = {returnEvent} AND ${tzDateE} >= toDate({dateTo}) - INTERVAL ${cohortLookback} ${intervalUnit} AND ${tzDateE} >= c.cohort_start AND ${tzDateE} <= toDate({dateTo}) AND dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) >= 0 AND dateDiff('${diffUnit}', c.cohort_start, ${bucketExprE}) < ${retentionPeriods} GROUP BY cohort_start, period_offset ORDER BY cohort_start DESC, period_offset LIMIT ${HOGQL_MAX_GROUP_ROWS}`
 
   return { cohortQuery, returnsQuery, values }
 }
@@ -148,11 +153,16 @@ export async function fetchPosthogRetention(
       results?: [string, number | string][]
     }
   } catch (err) {
+    // Rethrown: "PostHog failed" must not read as "nobody came back".
     logger.error(`PostHog retention cohort-sizes failed: ${String(err)}`)
-    return { cohorts: [], periodLabel: config.period }
+    throw err
   }
 
+  // The cohort window looks back cohortCount + retentionPeriods periods, so
+  // keep only the newest `cohortCount` rows — the number the view asked for.
+  const cohortCount = Math.max(1, Math.min(60, Math.floor(config.cohortCount)))
   const cohortSizes: CohortSizeRow[] = (sizesJson.results ?? [])
+    .slice(0, cohortCount)
     .map(([d, n]) => ({
       cohortStart: String(d ?? ''),
       size: Number(n) || 0,
@@ -172,7 +182,7 @@ export async function fetchPosthogRetention(
     }
   } catch (err) {
     logger.error(`PostHog retention returns failed: ${String(err)}`)
-    return { cohorts: [], periodLabel: config.period }
+    throw err
   }
 
   // Stitch: lookup cohort_start → row index, fill `returns[period_offset]`.

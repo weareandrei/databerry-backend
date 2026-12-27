@@ -1,10 +1,11 @@
 import type { Logger } from '@nestjs/common'
+import { chunk } from '../../common/paginate'
 import type { StripeRepository } from '../stripe.repository'
 import type { StripeApiClient } from '../stripe-api.client'
 import { resolveChargeLineItems } from './line-items.helper'
 import {
   replaceLineItems,
-  upsertCharge,
+  upsertCharges,
   upsertCustomers,
   upsertProducts,
   upsertSubscriptions,
@@ -17,6 +18,9 @@ import type {
   StripeSubscriptionRow,
 } from './types'
 
+/** Customer ids per existence check (they go in the request URL). */
+const CUSTOMERS_PER_CHECK = 150
+
 async function fillMissingCustomers(
   dataRepo: StripeRepository,
   stripeAccountId: string,
@@ -26,17 +30,23 @@ async function fillMissingCustomers(
 ): Promise<number> {
   if (ids.length === 0) return 0
 
-  const { data: existing, error } = await dataRepo.findCustomerIdsByAccount(
-    stripeAccountId,
-    ids,
-  )
-  if (error) {
-    logger?.warn(
-      `    ⚠ fillMissingCustomers existence check failed: ${error.message}`,
+  // Ids travel in the URL and a read returns at most 1,000 rows, so check
+  // in chunks: one `in` list with a few hundred customers failed outright
+  // (URL too long) and the gap-fill silently did nothing.
+  const present = new Set<string>()
+  for (const some of chunk(ids, CUSTOMERS_PER_CHECK)) {
+    const { data: existing, error } = await dataRepo.findCustomerIdsByAccount(
+      stripeAccountId,
+      some,
     )
-    return 0
+    if (error) {
+      logger?.warn(
+        `    ⚠ fillMissingCustomers existence check failed: ${error.message}`,
+      )
+      return 0
+    }
+    for (const r of existing ?? []) present.add(r.id as string)
   }
-  const present = new Set((existing ?? []).map(r => r.id as string))
   const missing = ids.filter(id => !present.has(id))
   if (missing.length === 0) return 0
 
@@ -104,6 +114,7 @@ export async function syncCharges(
   createdGte: number,
   createdLt: number,
   logger?: Logger,
+  denied: Set<string> = new Set(),
 ): Promise<number> {
   let processed = 0
   let hasMore = true
@@ -128,15 +139,29 @@ export async function syncCharges(
     const page = (await client.get('charges', params)) as unknown as StripeListPage<StripeChargeRow>
     const charges = page.data ?? []
 
+    // Persist the page's charge rows first (FK target for line items).
+    await upsertCharges(dataRepo, stripeAccountId, charges)
     for (const charge of charges) {
-      // Persist charge row first (FK target for line items).
-      await upsertCharge(dataRepo, stripeAccountId, charge)
       if (charge.customer) referencedCustomerIds.add(charge.customer)
+    }
+
+    // A paid invoice / Checkout Session can't change its lines, so charges
+    // whose line items we already have are done. Re-resolving them cost
+    // 2–3 Stripe calls per charge on every reconcile — hours on a busy
+    // account, past the job's time limit.
+    const attributed = await chargesWithLineItems(dataRepo, charges, logger)
+
+    for (const charge of charges) {
+      processed++
+      if (attributed.has(charge.id)) continue
+      // Failed charges never count, and card-testing runs make thousands
+      // of them: don't spend Stripe calls attributing them.
+      if (charge.status === 'failed') continue
 
       // Only succeeded charges contribute to revenue tiles, but we still
       // resolve line items for refunded charges (so future refund support
       // has the attribution it needs).
-      const lineItems = await resolveChargeLineItems(client, charge, logger)
+      const lineItems = await resolveChargeLineItems(client, charge, logger, denied)
 
       // Critical defence against "reconcile silently wipes everything".
       // `replaceLineItems` is DELETE-then-INSERT; if the resolver came up
@@ -173,8 +198,6 @@ export async function syncCharges(
           `    replaceLineItems SKIP  charge=${charge.id}  resolver returned 0 — existing rows preserved`,
         )
       }
-
-      processed++
     }
 
     hasMore = page.has_more
@@ -196,6 +219,24 @@ export async function syncCharges(
   )
 
   return processed
+}
+
+/**
+ * Ids of `charges` that already have stored line items. A failed read
+ * returns none, so every charge is resolved again (the old behaviour).
+ */
+async function chargesWithLineItems(
+  dataRepo: StripeRepository,
+  charges: StripeChargeRow[],
+  logger?: Logger,
+): Promise<Set<string>> {
+  if (charges.length === 0) return new Set()
+  const { data, error } = await dataRepo.findLineItemChargeIds(charges.map(c => c.id))
+  if (error) {
+    logger?.warn(`    ⚠ line-item existence check failed: ${error.message}`)
+    return new Set()
+  }
+  return new Set((data ?? []).map(r => r.charge_id as string))
 }
 
 /**

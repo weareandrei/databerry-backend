@@ -2,18 +2,34 @@
 
 ## Connection
 
-Two connection types:
+Users connect Stripe by pasting a read-only **restricted key** (`stripe_manual`,
+stored in `connections_stripe_manual`). This needs no Stripe account of ours.
 
-- **Stripe Connect (OAuth)** — user authorizes via Stripe dashboard; access token stored in `connections_stripe`
-- **Manual API key** — user pastes a secret key directly; stored in `connections_stripe_manual`
+Data is pulled with that key: a backfill on connect, a top-up when a dashboard
+opens, and a nightly reconcile.
 
-## How it works
+## Connect with Stripe (archived December 2026)
 
-- OAuth flow: user clicks "Connect Stripe" → redirected to Stripe → callback exchanges code for access token → stored with `stripe_account_id`
-- Manual key flow: user pastes their Stripe secret key → stored in `connections_stripe_manual`
-- Stripe sends payment events to `POST /webhooks/stripe` (signature verified with `STRIPE_WEBHOOK_SECRET`)
-- `payment_intent.succeeded` events increment the daily revenue for matching views via `addToDailyRevenue`
-- Live views call the Stripe Charges API on demand and cache the result via `ViewsService.upsertValue`
+One-click OAuth ("Stripe Connect") needs a Stripe account of our own, so it was
+removed: the OAuth start/callback routes, the reconnect flow and the
+`POST /webhooks/stripe` endpoint.
+
+The last version with it is tagged **`archive/stripe-connect`** in both repos
+(backend commit `fe24d32`, also part of `main`'s history). To read or restore:
+
+```bash
+git show archive/stripe-connect:src/stripe/connection/oauth.ts
+git checkout archive/stripe-connect -- src/stripe/connection src/stripe/webhook
+```
+
+Then re-add the two modules in `stripe.module.ts` and `webhooks.module.ts`, the
+route in `webhooks.controller.ts`, the OAuth queries in
+`connections.repository.ts`, and set `STRIPE_CLIENT_ID`, `STRIPE_SECRET_KEY` and
+`STRIPE_WEBHOOK_SECRET`.
+
+Connections made that way (type `stripe`, table `connections_stripe`) were kept:
+their data is still read with the stored token for as long as Stripe accepts it.
+They can't be reconnected — the user adds Stripe again with a key.
 
 ## Views
 
@@ -27,15 +43,6 @@ Two connection types:
 
 ```
 stripe/
-  connection/
-    connection.module.ts
-    connection.controller.ts   ← GET /stripe/oauth/start, GET /stripe/oauth/callback
-    oauth.ts                   ← StripeOAuthService
-  webhook/
-    webhook.module.ts
-    handler.ts                 ← StripeWebhookService.verifyEvent() + processEvent()
-    events/
-      payment-succeeded.ts     ← handlePaymentSucceeded() + addToDailyRevenue()
   views/
     views.module.ts
     views.controller.ts        ← GET /stripe/views/live-value, GET /stripe/views/chart-data

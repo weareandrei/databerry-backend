@@ -2,6 +2,9 @@ import { Logger } from '@nestjs/common'
 import { localMidnightUtc, todayInTz } from '../../../common/tz'
 import { CalendlyApiClient } from '../../calendly-api.client'
 
+/** Invitee lists read at once for a meeting list. */
+const INVITEE_READS_AT_ONCE = 5
+
 export interface CalendlyMeeting {
   startTime: string
   endTime: string
@@ -94,28 +97,35 @@ export async function computeMeetingsList(
 ): Promise<CalendlyMeeting[]> {
   const events = await getEventsInRange(token, connectionId, userUri, dateFrom, dateTo, tz)
   const apiClient = new CalendlyApiClient(token, connectionId)
-  const meetings: CalendlyMeeting[] = []
+  const meetings: CalendlyMeeting[] = new Array(events.length)
 
-  for (const event of events) {
-    const uri = event.uri as string
-    const uuid = uri.split('/').pop()!
+  // One invitee read per meeting: a few at a time, so a busy month
+  // doesn't take one round-trip after another.
+  let next = 0
+  const worker = async () => {
+    for (let i = next++; i < events.length; i = next++) {
+      const event = events[i]
+      const uri = event.uri as string
+      const uuid = uri.split('/').pop()!
 
-    let invitees: { name: string; email: string }[] = []
-    try {
-      invitees = await apiClient.listInvitees(uuid)
-    } catch {
-      logger.warn(`Failed to fetch invitees for event ${uuid}`)
+      let invitees: { name: string; email: string }[] = []
+      try {
+        invitees = await apiClient.listInvitees(uuid)
+      } catch {
+        logger.warn(`Failed to fetch invitees for event ${uuid}`)
+      }
+
+      meetings[i] = {
+        startTime: event.start_time as string,
+        endTime: event.end_time as string,
+        name: event.name as string,
+        bookingUri: uri,
+        invitees,
+        description: (event.description ?? null) as string | null,
+      }
     }
-
-    meetings.push({
-      startTime: event.start_time as string,
-      endTime: event.end_time as string,
-      name: event.name as string,
-      bookingUri: uri,
-      invitees,
-      description: (event.description ?? null) as string | null,
-    })
   }
+  await Promise.all(Array.from({ length: Math.min(INVITEE_READS_AT_ONCE, events.length) }, worker))
 
   return meetings
 }

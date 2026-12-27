@@ -58,6 +58,8 @@ export interface ReloadResult {
   productCount?: number
   customerCount?: number
   subCount?: number
+  /** Resources the key can't read (e.g. 'subscriptions') — the UI says which permission to add. */
+  missingPermissions: string[]
 }
 
 @Injectable()
@@ -287,6 +289,7 @@ export class StripeLiveSyncService {
       productCount: result.productCount,
       customerCount: result.customerCount,
       subCount: result.subCount,
+      missingPermissions: result.missingPermissions,
     }
   }
 

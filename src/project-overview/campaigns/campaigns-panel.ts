@@ -1,13 +1,15 @@
 import { classifyConnectionError } from '../../connections/connection-health'
+import { GoogleAnalyticsAdminClient } from '../../google-analytics/google-analytics-admin.client'
 import {
   fetchPosthogCampaignByEmail,
   fetchPosthogCampaignVisitors,
   isPaidMedium,
 } from '../../posthog/views/live/campaigns'
-import { fetchAccountCharges } from '../../stripe/views/storage-queries'
+import { minorUnits } from '../../stripe/views/currency'
 import type { OverviewProviderStatus } from '../overview-types'
 import { callProvider, type OverviewDeps } from '../provider-call'
-import { acceptRevenueCurrency, selectStripeAccounts } from '../revenue/stripe-revenue'
+import { fetchCustomerEmails } from '../revenue/first-time-customers'
+import { fetchProjectCharges, type ProjectCharges } from '../revenue/project-charges'
 import { gaClientFor } from '../traffic/ga-traffic'
 import { requirePosthog } from '../traffic/posthog-traffic'
 import {
@@ -20,8 +22,6 @@ import {
 
 /** Rows sent to the widget; the totals cover every campaign. */
 const MAX_ROWS = 200
-/** Customer ids per lookup — they travel in the request URL. */
-const CUSTOMERS_PER_QUERY = 150
 
 /** State of one side of the table. */
 export interface CampaignSourceState {
@@ -29,9 +29,14 @@ export interface CampaignSourceState {
   /**
    * `not_connected` — nothing of this kind serves the project.
    * `restricted`    — (spend) the Google user may not see cost data.
+   * `no_ads_link`   — (spend) the GA property isn't linked to Google Ads, so
+   *                   GA has no cost to report (shown as "no data", not 0).
+   * `unmatched`     — (revenue) none of the payers could be found in PostHog
+   *                   (it doesn't identify people by email), so revenue
+   *                   can't be split by campaign.
    * otherwise the outcome of the calls made for this response.
    */
-  status: OverviewProviderStatus | 'not_connected' | 'restricted'
+  status: OverviewProviderStatus | 'not_connected' | 'restricted' | 'no_ads_link' | 'unmatched'
 }
 
 export interface OverviewCampaignsResponse {
@@ -75,7 +80,7 @@ export async function fetchCampaignsPanel(
   const posthog = traffic.find(c => c.type === 'posthog')?.id ?? null
 
   // Revenue first: it decides the currency we ask GA to report spend in.
-  const charges = await fetchCharges(deps, stripe, dateFrom, dateTo, tz)
+  const charges = await fetchProjectCharges(deps, stripe, dateFrom, dateTo, tz, ' (campaigns)')
   const revenueCurrency = charges?.currency?.toUpperCase() ?? null
 
   const [spend, visitors, payments] = await Promise.all([
@@ -108,50 +113,6 @@ export async function fetchCampaignsPanel(
   }
 }
 
-type Charges = {
-  currency: string | null
-  rows: { customerId: string | null; amount: number }[]
-  connectionId: string
-  failed: boolean
-}
-
-/** Stored charges of the project's Stripe accounts in the range; null = no Stripe. */
-async function fetchCharges(
-  deps: OverviewDeps,
-  conns: { id: string }[],
-  dateFrom: string,
-  dateTo: string,
-  tz: string,
-): Promise<Charges | null> {
-  if (conns.length === 0) return null
-  const { selected, failed } = await selectStripeAccounts(deps, conns, ' (campaigns)')
-  const out: Charges = {
-    currency: null,
-    rows: [],
-    connectionId: selected[0]?.connectionId ?? conns[0].id,
-    failed: failed > 0,
-  }
-  const sets = await Promise.all(
-    selected.map(s =>
-      fetchAccountCharges(deps.stripeRepository, s.accountId, dateFrom, dateTo, s.productFilter, tz)
-        .then(set => ({ ...set, connectionId: s.connectionId }))
-        .catch(err => {
-          deps.logger.warn(`Stripe connection ${s.connectionId} failed (campaigns): ${String(err)}`)
-          out.failed = true
-          return null
-        }),
-    ),
-  )
-  // Same rule as every revenue total: one currency, no conversion.
-  for (const set of sets) {
-    if (!set) continue
-    if (!acceptRevenueCurrency(deps.logger, out.currency, set.currency, set.connectionId)) continue
-    out.currency ??= set.currency
-    for (const r of set.rows) out.rows.push({ customerId: r.customerId, amount: r.amount })
-  }
-  return out
-}
-
 async function fetchSpend(
   deps: OverviewDeps,
   connectionId: string | null,
@@ -171,6 +132,16 @@ async function fetchSpend(
     const costs = await client.fetchCampaignCosts(propertyId, dateFrom, dateTo, currency)
     await deps.health.markOk(connectionId)
     if (costs.restricted) return none('restricted')
+    // No cost at all: either no ads ran in the range, or GA can't know about
+    // them. Only the second is worth explaining, and a spend of 0 would read
+    // as "your ads were free" in the totals.
+    if (costs.rows.length === 0) {
+      const token = await deps.gaOAuthService.ensureFreshToken(connectionId)
+      const linked = await new GoogleAnalyticsAdminClient(token).hasGoogleAdsLink(propertyId, {
+        connectionId,
+      })
+      if (linked === false) return none('no_ads_link')
+    }
     return { ads: costs.rows, currency: costs.currency, state: { connectionId, status: 'ok' } }
   } catch (err) {
     deps.logger.warn(`campaign costs failed (connection=${connectionId}): ${String(err)}`)
@@ -230,7 +201,7 @@ async function fetchVisitors(
 async function attributePayments(
   deps: OverviewDeps,
   posthog: string | null,
-  charges: Charges | null,
+  charges: ProjectCharges | null,
 ): Promise<{ rows: Payment[] | null; state: CampaignSourceState }> {
   if (!charges) return { rows: null, state: { connectionId: null, status: 'not_connected' } }
   const connectionId = charges.connectionId
@@ -240,7 +211,9 @@ async function attributePayments(
 
   let emailOf: Map<string, string>
   try {
-    emailOf = await fetchCustomerEmails(deps, charges.rows)
+    emailOf = await fetchCustomerEmails(deps, [
+      ...new Set(charges.rows.flatMap(c => c.customerId ?? [])),
+    ])
   } catch (err) {
     deps.logger.warn(`campaign revenue: customer lookup failed: ${String(err)}`)
     return { rows: null, state: { connectionId, status: 'error' } }
@@ -259,6 +232,11 @@ async function attributePayments(
     if (!res.ok) return { rows: null, state: { connectionId: posthog, status: res.status } }
     signals = res.value
   }
+  // Nobody found: every campaign would show 0 revenue, which reads as
+  // "these ads bring nothing" (and feeds the "ads lose money" insight).
+  if (charges.rows.length > 0 && signals.size === 0) {
+    return { rows: null, state: { connectionId: posthog, status: 'unmatched' } }
+  }
 
   const divisor = minorUnits(charges.currency)
   const rows = charges.rows.map((c, i): Payment => {
@@ -271,40 +249,4 @@ async function attributePayments(
     }
   })
   return { rows, state: { connectionId, status: 'ok' } }
-}
-
-/** Stripe customer id → lower-case email, for the customers who have one. */
-async function fetchCustomerEmails(
-  deps: OverviewDeps,
-  charges: { customerId: string | null }[],
-): Promise<Map<string, string>> {
-  const ids = [...new Set(charges.map(c => c.customerId).filter((id): id is string => !!id))]
-  const chunks: string[][] = []
-  for (let i = 0; i < ids.length; i += CUSTOMERS_PER_QUERY) {
-    chunks.push(ids.slice(i, i + CUSTOMERS_PER_QUERY))
-  }
-  const out = new Map<string, string>()
-  for (const chunk of chunks) {
-    const { data, error } = await deps.stripeRepository.findCustomersByIds(chunk)
-    if (error) throw new Error(`stripe_customers read: ${error.message}`)
-    for (const c of data ?? []) {
-      const email = ((c.email as string | null) ?? '').trim().toLowerCase()
-      if (email) out.set(c.id as string, email)
-    }
-  }
-  return out
-}
-
-/** How many of Stripe's smallest units make one unit (USD 100, JPY 1, KWD 1000). */
-export function minorUnits(currency: string | null): number {
-  if (!currency) return 100
-  try {
-    const digits = new Intl.NumberFormat('en', {
-      style: 'currency',
-      currency,
-    }).resolvedOptions().maximumFractionDigits
-    return 10 ** (digits ?? 2)
-  } catch {
-    return 100
-  }
 }

@@ -1,5 +1,5 @@
 import { timelineCategory } from './timeline-category'
-import { toTimelineEvent } from './people-timeline.service'
+import { toTimelineEvent } from './timeline-event'
 
 describe('timelineCategory', () => {
   it.each([

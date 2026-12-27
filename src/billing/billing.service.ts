@@ -1,9 +1,11 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common'
 import Stripe from 'stripe'
 import { getPrimaryFrontendUrl } from '../common/frontend-url'
@@ -14,9 +16,8 @@ import { BillingRepository } from './billing.repository'
 /**
  * Billing service — Databerry charging users for subscriptions.
  *
- * Distinct from `StripeWebhookService` / `StripeConnectService`,
- * which deal with the user's OWN Stripe (their Connect account
- * where their customers pay them, used as a data source). This
+ * Distinct from `src/stripe/`, which deals with the user's OWN
+ * Stripe (where their customers pay them, used as a data source). This
  * service deals with OUR Stripe — the platform account where
  * Databerry receives subscription payments from its users.
  *
@@ -38,9 +39,7 @@ import { BillingRepository } from './billing.repository'
  * Env vars consumed:
  *   - STRIPE_SECRET_KEY             — platform secret (sk_test_… / sk_live_…)
  *   - STRIPE_BILLING_WEBHOOK_SECRET — webhook signing secret for THIS
- *                                     endpoint (distinct from the
- *                                     Connect webhook secret used by
- *                                     `StripeWebhookService`)
+ *                                     endpoint
  *   - FRONTEND_URL                  — comma-separated list of allowed
  *                                     frontend origins (CORS). For success/
  *                                     cancel redirects we use only the
@@ -59,13 +58,14 @@ export class BillingService {
    * Lazy Stripe client — initialised on first use rather than at
    * boot so a missing `STRIPE_SECRET_KEY` doesn't crash the whole
    * NestJS process (only the billing endpoints fail). Matches the
-   * pattern `StripeWebhookService` uses.
+   * pattern the other integrations use.
    */
   private getStripe(): Stripe {
     if (this.stripe) return this.stripe
     const key = process.env.STRIPE_SECRET_KEY
     if (!key) {
-      throw new Error('STRIPE_SECRET_KEY is not set')
+      this.logger.error('STRIPE_SECRET_KEY is not set — billing is off')
+      throw new ServiceUnavailableException('Billing is not available right now. Please try again later.')
     }
     this.stripe = new Stripe(key)
     return this.stripe
@@ -110,6 +110,21 @@ export class BillingService {
       throw new BadRequestException(
         `Plan ${planId} is missing stripe_price_id — populate it in the subscriptions table`,
       )
+    }
+
+    // A second Checkout would start a second subscription next to the
+    // current one — both billed every month. Switching plans needs the
+    // existing subscription changed instead, which isn't self-serve yet.
+    const { data: billing, error: billingError } = await this.billingRepository.findBillingState({ userId })
+    if (billingError) throw new Error(`billing state lookup failed: ${billingError.message}`)
+    if (billing?.stripe_subscription_id && billing.plan_id && billing.plan_id !== 'free') {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'ALREADY_SUBSCRIBED',
+        message:
+          'You already have a paid plan. To switch plans, email team@heavenmade.org — a second checkout would bill you twice.',
+        currentPlanId: billing.plan_id,
+      })
     }
 
     const customerId = await this.getOrCreateCustomer(userId, userEmail)
@@ -229,8 +244,11 @@ export class BillingService {
       throw new InternalServerErrorException('Billing webhook is not configured')
     }
 
+    // Outside the try: a missing STRIPE_SECRET_KEY is a 503 (Stripe retries),
+    // not an "invalid signature".
+    const stripe = this.getStripe()
     try {
-      return this.getStripe().webhooks.constructEvent(rawBody, signature, webhookSecret)
+      return stripe.webhooks.constructEvent(rawBody, signature, webhookSecret)
     } catch (err) {
       // Body / signature state only — never log any part of the secret.
       this.logger.error(

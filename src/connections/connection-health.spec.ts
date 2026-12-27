@@ -40,6 +40,45 @@ describe('classifyConnectionError', () => {
   })
 })
 
+describe('provider errors that know their reason (PostHog)', () => {
+  it('maps a 404 (project deleted / other region) to needs_setup, not error', () => {
+    expect(classifyConnectionError(new PosthogApiError(404, { detail: 'Not found.' }))).toBe('needs_setup')
+  })
+
+  it('maps missing permissions and project access to needs_reauth', () => {
+    expect(
+      classifyConnectionError(new PosthogApiError(403, { detail: "API key missing required scope 'query:read'" })),
+    ).toBe('needs_reauth')
+    expect(
+      classifyConnectionError(new PosthogApiError(403, { detail: 'does not have access to the requested project' })),
+    ).toBe('needs_reauth')
+  })
+
+  it('stores the sentence the user can act on, not "PostHog API error 403"', () => {
+    const err = new PosthogApiError(403, { detail: "API key missing required scope 'query:read'" })
+    const message = describeConnectionError(err)
+    expect(message).toMatch(/missing a permission/)
+    expect(message).toContain('query:read')
+    expect(message).not.toMatch(/^PostHog API error/)
+    expect(describeConnectionError(new PosthogApiError(404, 'x'))).toMatch(/couldn't find this project/)
+  })
+
+  it('still redacts a key that ends up in a userMessage', () => {
+    const err = Object.assign(new Error('x'), { userMessage: 'Rejected key phx_abcdef123 for this project' })
+    expect(describeConnectionError(err)).not.toContain('phx_abcdef123')
+  })
+
+  it('maps the GA "property is gone" exception to needs_setup with its own message', () => {
+    const err = new ConnectionNeedsSetupException('c1', 'The GA property was removed. Pick another one.')
+    expect(classifyConnectionError(err)).toBe('needs_setup')
+    expect(describeConnectionError(err)).toBe('The GA property was removed. Pick another one.')
+  })
+
+  it('leaves a plain 404 (e.g. our own "not found") as error', () => {
+    expect(classifyConnectionError(new NotFoundException('Connection not found'))).toBe('error')
+  })
+})
+
 describe('sanitizeErrorMessage', () => {
   it('drops response bodies', () => {
     expect(sanitizeErrorMessage('PostHog API error 500: {"detail":"secret stuff"}')).toBe('PostHog API error 500')
@@ -104,7 +143,9 @@ describe('ConnectionHealthService', () => {
     const { svc, update } = fakeSupabase()
     const health = new ConnectionHealthService(svc)
     await expect(health.markFailure('c1', new PosthogApiError(401, { detail: 'phx_secret' }))).resolves.toBe('needs_reauth')
-    expect(update.mock.calls[0][0]).toMatchObject({ status: 'needs_reauth', last_error: 'PostHog API error 401' })
+    expect(update.mock.calls[0][0]).toMatchObject({ status: 'needs_reauth' })
+    expect(update.mock.calls[0][0].last_error).toMatch(/didn't accept the API key/)
+    expect(update.mock.calls[0][0].last_error).not.toContain('phx_secret')
   })
 
   it('silently stops writing when the columns are missing', async () => {

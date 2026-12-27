@@ -11,7 +11,8 @@ export type TimelineCategory =
   | 'signup' // signed up / created an account (custom events)
   | 'event' // any other tracked event
 
-const SIGNUP = /sign[\s_-]?up|signed[\s_-]?up|register|create[d]?[\s_-]?account|account[\s_-]?created/i
+const SIGNUP =
+  /sign[\s_-]?up|signed[\s_-]?up|register|create[d]?[\s_-]?account|account[\s_-]?created/i
 
 export function timelineCategory(eventKey: string): TimelineCategory {
   switch (eventKey) {

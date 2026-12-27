@@ -9,12 +9,39 @@ import {
   fetchActiveSubsAndMrr,
   fetchChurnRate30d,
   fetchTopCustomers,
+  getAccountDataState,
   getConnectionProductFilter,
   getStripeAccountIdForConnection,
   type ChargeRow,
   type TopCustomerRow,
 } from './storage-queries'
 import type { ChartPoint } from './stripe-api.helpers'
+
+/**
+ * `GET /stripe/views/live-value` body. `value` is null when it can't be
+ * known; then `unavailable` is set and `reason` says why:
+ *   - 'missing_permissions': the key can't read what this tile needs
+ *     (`missingPermissions` names it — e.g. ['subscriptions'] for MRR);
+ * `importing` = the first 90-day import is still running, so the value
+ * covers only what's been imported so far (not a real 0).
+ */
+export interface StripeLiveValue {
+  value: string | null
+  unavailable?: boolean
+  currency?: string | null
+  reason?: 'missing_permissions'
+  missingPermissions?: string[]
+  importing?: boolean
+}
+
+/** Which resource each tile's value comes from. */
+const TILE_RESOURCE: Record<string, string> = {
+  stripe_gross_today: 'charges',
+  stripe_gross: 'charges',
+  stripe_mrr: 'subscriptions',
+  stripe_active_subs: 'subscriptions',
+  stripe_churn_rate: 'subscriptions',
+}
 import {
   addDaysToDateStr,
   dateStrInTz,
@@ -83,9 +110,9 @@ export class StripeViewsService {
     dateFrom?: string,
     dateTo?: string,
     tz: string = 'UTC',
-  ): Promise<{ value: string | null; unavailable?: boolean; currency?: string | null }> {
+  ): Promise<StripeLiveValue> {
     const ctx = buildViewFetchContext(dateFrom, dateTo, tz)
-    const { from, to, isSingleDay } = ctx
+    const { from, to } = ctx
 
     this.logger.log(
       `fetchLiveValue  connectionId=${connectionId}  viewType=${viewType}  ${from}→${to}  tz=${ctx.tz}`,
@@ -94,6 +121,48 @@ export class StripeViewsService {
     if (!LIVE_VALUE_TYPES.has(viewType)) {
       throw new NotFoundException(`Unknown live view type: ${viewType}`)
     }
+    const result = await this.fetchLiveValueRaw(connectionId, viewType, userId, ctx, tz)
+    return this.withDataState(connectionId, viewType, result)
+  }
+
+  /**
+   * Mark a tile whose value isn't the whole truth: the key can't read its
+   * resource (value → null, `reason`), or the first import is still
+   * running (`importing`). Ownership was already checked by the read.
+   */
+  private async withDataState(
+    connectionId: string,
+    viewType: string,
+    result: StripeLiveValue,
+  ): Promise<StripeLiveValue> {
+    if (result.unavailable) return result
+    const accountId = await getStripeAccountIdForConnection(
+      this.connectionsRepository,
+      connectionId,
+    )
+    if (!accountId) return result
+    const state = await getAccountDataState(this.stripeRepository, accountId)
+    const resource = TILE_RESOURCE[viewType]
+    if (resource && state.missingPermissions.includes(resource)) {
+      return {
+        value: null,
+        unavailable: true,
+        reason: 'missing_permissions',
+        missingPermissions: state.missingPermissions,
+        ...(result.currency !== undefined ? { currency: result.currency } : {}),
+      }
+    }
+    return state.importing ? { ...result, importing: true } : result
+  }
+
+  private async fetchLiveValueRaw(
+    connectionId: string,
+    viewType: string,
+    userId: string,
+    ctx: ReturnType<typeof buildViewFetchContext>,
+    tz: string,
+  ): Promise<StripeLiveValue> {
+    const { from, to, isSingleDay } = ctx
 
     // SaaS-metric tiles read `stripe_subscriptions` directly — no charge-set
     // bucketing. Date range is ignored (MRR/active/churn are point-in-time).
@@ -207,7 +276,7 @@ export class StripeViewsService {
     dateFrom?: string,
     dateTo?: string,
     tz: string = 'UTC',
-  ): Promise<{ customers: TopCustomerRow[]; unavailable?: boolean }> {
+  ): Promise<{ customers: TopCustomerRow[]; unavailable?: boolean; currency?: string | null }> {
     const ctx = buildViewFetchContext(dateFrom, dateTo, tz)
     const { from, to } = ctx
     tz = ctx.tz
@@ -232,7 +301,7 @@ export class StripeViewsService {
       this.connectionsRepository,
       connectionId,
     )
-    const customers = await fetchTopCustomers(
+    const { customers, currency } = await fetchTopCustomers(
       this.stripeRepository,
       accountId,
       productFilter,
@@ -243,7 +312,8 @@ export class StripeViewsService {
     )
 
     this.logger.log(`  ✓ fetchTopCustomers → ${customers.length} customer(s)`)
-    return { customers }
+    // `amountCents` is minor units of `currency` (¥ has no cents) — additive on the wire.
+    return { customers, currency }
   }
 
   async fetchChartData(

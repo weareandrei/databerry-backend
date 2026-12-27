@@ -55,6 +55,14 @@ export interface McpConnectionConfig {
   extraHeaders?: Record<string, string> | null
 }
 
+/**
+ * A Streamable-HTTP session. Servers that keep state answer `initialize`
+ * with an `Mcp-Session-Id` header and refuse later calls without it.
+ */
+export interface McpSession {
+  id: string | null
+}
+
 /** MCP tool definition as returned by `tools/list`. */
 export interface McpToolDefinition {
   name: string
@@ -105,6 +113,7 @@ async function rpc(
   url: string,
   headers: Record<string, string>,
   body: object,
+  session?: McpSession,
 ): Promise<unknown> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
@@ -113,7 +122,7 @@ async function rpc(
   try {
     res = await safeFetch(url, {
       method: 'POST',
-      headers,
+      headers: session?.id ? { ...headers, 'Mcp-Session-Id': session.id } : headers,
       body: JSON.stringify(body),
       signal: controller.signal,
     })
@@ -142,6 +151,9 @@ async function rpc(
     }
     throw new Error(`MCP server returned HTTP ${res.status}.`)
   }
+
+  const sessionId = res.headers.get('mcp-session-id')
+  if (session && sessionId) session.id = sessionId
 
   const ct = res.headers.get('content-type') ?? ''
   const text = await res.text()
@@ -183,13 +195,27 @@ async function rpc(
   return parsed
 }
 
+/**
+ * The JSON-RPC response in an SSE stream. A server may send notifications
+ * (progress, logs) before it, so the first event carrying `result` or
+ * `error` wins; failing that, the first event at all.
+ */
 function parseFirstSseJsonEvent(text: string): unknown {
+  let first: unknown = undefined
   for (const line of text.split(/\r?\n/)) {
-    if (line.startsWith('data:')) {
-      const payload = line.slice(5).trim()
-      if (payload) return JSON.parse(payload)
+    if (!line.startsWith('data:')) continue
+    const payload = line.slice(5).trim()
+    if (!payload) continue
+    let event: unknown
+    try {
+      event = JSON.parse(payload)
+    } catch {
+      continue
     }
+    if (event && typeof event === 'object' && ('result' in event || 'error' in event)) return event
+    if (first === undefined) first = event
   }
+  if (first !== undefined) return first
   throw new Error('MCP server returned an SSE stream with no `data:` event.')
 }
 
@@ -204,7 +230,7 @@ async function safeReadText(res: Response): Promise<string> {
 // ── Public surface ────────────────────────────────────────────────
 
 /** Negotiate the protocol. Throws on transport/auth failure. */
-export async function mcpInitialize(config: McpConnectionConfig): Promise<void> {
+export async function mcpInitialize(config: McpConnectionConfig, session?: McpSession): Promise<void> {
   const url = new URL(config.serverUrl).toString() // throws on malformed URL
   await rpc(url, buildHeaders(config), {
     jsonrpc: '2.0',
@@ -215,7 +241,7 @@ export async function mcpInitialize(config: McpConnectionConfig): Promise<void> 
       capabilities: {},
       clientInfo: { name: 'databerry', version: '1.0.0' },
     },
-  })
+  }, session)
 }
 
 /**
@@ -225,6 +251,7 @@ export async function mcpInitialize(config: McpConnectionConfig): Promise<void> 
  */
 export async function mcpListTools(
   config: McpConnectionConfig,
+  session?: McpSession,
 ): Promise<McpToolDefinition[]> {
   const url = new URL(config.serverUrl).toString()
   const result = await rpc(url, buildHeaders(config), {
@@ -232,7 +259,7 @@ export async function mcpListTools(
     id: 2,
     method: 'tools/list',
     params: {},
-  })
+  }, session)
   if (
     !result ||
     typeof result !== 'object' ||
@@ -256,6 +283,7 @@ export async function mcpCallTool(
   config: McpConnectionConfig,
   toolName: string,
   args: Record<string, unknown>,
+  session?: McpSession,
 ): Promise<unknown> {
   const url = new URL(config.serverUrl).toString()
   return rpc(url, buildHeaders(config), {
@@ -263,5 +291,5 @@ export async function mcpCallTool(
     id: 3,
     method: 'tools/call',
     params: { name: toolName, arguments: args },
-  })
+  }, session)
 }

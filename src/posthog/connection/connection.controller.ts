@@ -35,6 +35,9 @@ import { ListPosthogProjectsBody } from './connection.schemas'
  * logs. Behaviour is otherwise identical.
  */
 
+/** Pages of projects read (100 each) — 1,000 projects. */
+const MAX_PROJECT_PAGES = 10
+
 interface PosthogProjectRow {
   id: number
   name: string
@@ -71,11 +74,20 @@ export class PosthogConnectionController {
       throw new UnauthorizedException(PHC_KEY_MESSAGE)
     }
 
-    const res = await safeFetch(
-      `${host}/api/projects/`,
-      { headers: { Authorization: `Bearer ${apiKey}` } },
-      { trustedHosts: POSTHOG_CLOUD_HOSTS },
-    )
+    const get = async (url: string) => {
+      try {
+        return await safeFetch(
+          url,
+          { headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(20_000) },
+          { trustedHosts: POSTHOG_CLOUD_HOSTS },
+        )
+      } catch (err) {
+        // DNS failure, timeout, refused — a clear 502, not an unhandled 500.
+        this.logger.warn(`PostHog projects request failed: ${String(err)}`)
+        throw new BadGatewayException("Couldn't reach PostHog. Check the region / host and try again.")
+      }
+    }
+    const res = await get(`${host}/api/projects/`)
 
     if (!res.ok) {
       const responseBody = await res.json().catch(() => ({}))
@@ -112,8 +124,23 @@ export class PosthogConnectionController {
       )
     }
 
-    const data = (await res.json()) as { results?: PosthogProjectRow[] }
-    const projects = (data.results ?? []).map(p => ({
+    // The list is paginated (100 a page): an agency account with more
+    // projects than that never saw the rest. `next` comes from the response
+    // body, so only its path + query are kept, on the host we checked.
+    const rows: PosthogProjectRow[] = []
+    let page = res
+    for (let i = 0; ; i++) {
+      const data = (await page.json().catch(() => ({}))) as {
+        results?: PosthogProjectRow[]
+        next?: string | null
+      }
+      rows.push(...(data.results ?? []))
+      if (!data.next || i >= MAX_PROJECT_PAGES - 1) break
+      const next = new URL(data.next, 'http://placeholder.invalid')
+      page = await get(`${new URL(host).origin}${next.pathname}${next.search}`)
+      if (!page.ok) break
+    }
+    const projects = rows.map(p => ({
       id: String(p.id),
       name: p.name,
       organization: p.organization ?? null,

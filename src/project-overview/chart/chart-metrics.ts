@@ -2,7 +2,10 @@ import {
   fetchPosthogSourcesByBucket,
   fetchPosthogEventCountByBucket,
 } from '../../posthog/views/live/sources'
+import type { RevenueBuckets } from '../../stripe/views/live/revenue-by-bucket'
+import { minorUnits } from '../../stripe/views/currency'
 import type {
+  Bucket,
   BucketSourceMap,
   ChartFetchContext,
   PrimaryMetric,
@@ -15,6 +18,26 @@ import { fetchSessionsByBucket } from '../traffic/traffic-metrics'
 import { fetchStripeRevenueForProject } from '../revenue/stripe-revenue'
 import { revenueTzForGrid } from './buckets'
 import { assignFlatRows, assignSourceRows } from './chart-assembly'
+
+/**
+ * Revenue per column, in major units of its own currency (a yen is not a
+ * hundredth of anything). Each amount goes to the column whose time span
+ * holds it, rather than the one starting at exactly that second: on a DST
+ * day Stripe's hours and the wall-clock columns don't start together.
+ */
+export function revenuePerBucket(
+  buckets: Pick<Bucket, 'start' | 'end'>[],
+  { currency, buckets: amounts }: RevenueBuckets,
+): number[] {
+  const divisor = minorUnits(currency)
+  const out = buckets.map(() => 0)
+  for (const a of amounts) {
+    const ms = a.bucketUnix * 1000
+    const i = buckets.findIndex(b => b.start.getTime() <= ms && ms < b.end.getTime())
+    if (i >= 0) out[i] += a.value / divisor
+  }
+  return out
+}
 
 /**
  * Visitors / pageviews / conversions / revenue → fill the per-bucket
@@ -103,7 +126,7 @@ export async function accumulatePrimaryMetric(
   // wrinkle vs. visitors/conversions is the cents-to-dollars
   // conversion and the synthetic "Revenue" source row.
   try {
-    const { buckets: amounts } = await fetchStripeRevenueForProject(
+    const revenue = await fetchStripeRevenueForProject(
       deps,
       ctx.userId,
       ctx.projectId,
@@ -112,10 +135,9 @@ export async function accumulatePrimaryMetric(
       gran,
       revenueTzForGrid(gran, tz),
     )
-    const byUnix = new Map(amounts.map(a => [a.bucketUnix, a.value]))
+    const perBucket = revenuePerBucket(buckets, revenue)
     for (let i = 0; i < buckets.length; i++) {
-      const cents = byUnix.get(buckets[i].unix) ?? 0
-      const dollars = cents / 100
+      const dollars = perBucket[i]
       if (dollars > 0) {
         byBucketTotal[i] += dollars
         byBucketSources[i].set('revenue', { label: 'Revenue', color: '#635bff', value: dollars })
@@ -144,7 +166,7 @@ export async function accumulateSecondaryMetric(
 
   if (secondaryMetric === 'revenue') {
     try {
-      const { buckets: amounts } = await fetchStripeRevenueForProject(
+      const revenue = await fetchStripeRevenueForProject(
         deps,
         ctx.userId,
         ctx.projectId,
@@ -153,10 +175,10 @@ export async function accumulateSecondaryMetric(
         gran,
         revenueTzForGrid(gran, tz),
       )
-      const byUnix = new Map(amounts.map(a => [a.bucketUnix, a.value]))
+      const perBucket = revenuePerBucket(buckets, revenue)
       let sum = 0
       for (let i = 0; i < buckets.length; i++) {
-        const dollars = (byUnix.get(buckets[i].unix) ?? 0) / 100
+        const dollars = perBucket[i]
         bySecondary[i] = dollars
         sum += dollars
       }

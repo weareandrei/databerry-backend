@@ -22,7 +22,10 @@ export class PeopleRepository {
       .limit(opts.limit)
 
     if (opts.search) {
-      query = query.or(`primary_email.ilike.${opts.search},display_name.ilike.${opts.search}`)
+      // Quoted, so a comma or bracket in what was typed ("Smith, John")
+      // stays part of the value instead of breaking the filter.
+      const value = `"${opts.search.replace(/["\\]/g, '\\$&')}"`
+      query = query.or(`primary_email.ilike.${value},display_name.ilike.${value}`)
     }
 
     return query
@@ -42,7 +45,7 @@ export class PeopleRepository {
     return this.supabaseService
       .getClient()
       .from('people')
-      .select('id')
+      .select('id, project_id')
       .eq('user_id', userId)
       .eq('id', personId)
       .maybeSingle()
@@ -153,6 +156,20 @@ export class PeopleRepository {
       .eq('id', id)
   }
 
+  /**
+   * Forget how far a person's stored PostHog activity goes, so the next
+   * refresh reads their whole history again (best effort; the table only
+   * exists once scripts/2026-12-people-activity.sql is applied).
+   */
+  resetActivityState(userId: string, personId: string) {
+    return this.supabaseService
+      .getClient()
+      .from('people_activity_state')
+      .delete()
+      .eq('user_id', userId)
+      .eq('person_id', personId)
+  }
+
   deleteIdentifierById(id: string) {
     return this.supabaseService.getClient().from('people_identifiers').delete().eq('id', id)
   }
@@ -167,23 +184,6 @@ export class PeopleRepository {
       })
   }
 
-  findIdentifiersByConnectionSourcePage(
-    userId: string,
-    connectionId: string,
-    source: string,
-    from: number,
-    to: number,
-  ) {
-    return this.supabaseService
-      .getClient()
-      .from('people_identifiers')
-      .select('external_id, person_id')
-      .eq('user_id', userId)
-      .eq('connection_id', connectionId)
-      .eq('source', source)
-      .range(from, to)
-  }
-
   // ── people_events ─────────────────────────────────────────────
 
   findEventsByPersonId(userId: string, personId: string, limit: number) {
@@ -191,10 +191,12 @@ export class PeopleRepository {
       .getClient()
       .from('people_events')
       .select(
-        'id, occurred_at, properties, source_event_id, connection_id, event_definitions(event_key, display_name, source)',
+        'id, occurred_at, properties, source_event_id, connection_id, event_definitions!inner(event_key, display_name, source)',
       )
       .eq('user_id', userId)
       .eq('person_id', personId)
+      // PostHog events once copied here are read live now.
+      .neq('event_definitions.source', 'posthog')
       .order('occurred_at', { ascending: false })
       .limit(limit)
   }
@@ -218,16 +220,6 @@ export class PeopleRepository {
       .in('person_id', loserIds)
   }
 
-  deleteSyntheticFirstSeen(userId: string, connectionId: string) {
-    return this.supabaseService
-      .getClient()
-      .from('people_events')
-      .delete()
-      .eq('user_id', userId)
-      .eq('connection_id', connectionId)
-      .like('source_event_id', '%:first_seen')
-  }
-
   // ── event_definitions ─────────────────────────────────────────
 
   upsertEventDefinition(row: Record<string, unknown>) {
@@ -241,11 +233,11 @@ export class PeopleRepository {
 
   // ── connection_sync_state ─────────────────────────────────────
 
-  findLastEventAt(connectionId: string, userId: string) {
+  findLastSyncedAt(connectionId: string, userId: string) {
     return this.supabaseService
       .getClient()
       .from('connection_sync_state')
-      .select('last_event_at')
+      .select('last_synced_at')
       .eq('connection_id', connectionId)
       .eq('user_id', userId)
       .maybeSingle()

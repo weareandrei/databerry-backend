@@ -33,20 +33,35 @@ export function safeTzLiteral(tz: string | undefined | null): string {
   return typeof tz === 'string' && /^[A-Za-z0-9_/+-]+$/.test(tz) ? tz : 'UTC'
 }
 
+const formatters = new Map<string, Intl.DateTimeFormat>()
+
+/**
+ * One formatter per zone, kept: making one costs far more than using it, and
+ * a year of charges is read a row at a time.
+ */
+function formatterFor(tz: string): Intl.DateTimeFormat {
+  let fmt = formatters.get(tz)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+    formatters.set(tz, fmt)
+  }
+  return fmt
+}
+
 /**
  * Decompose a UTC `Date` into year/month/day/hour as observed in `tz`.
  * Returns hour=0 for midnight (we normalize Intl's "24" edge case).
  */
 export function fieldsInTz(date: Date, tz: string): ZonedFields {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    hour12: false,
-  })
-  const parts = fmt.formatToParts(date)
+  const parts = formatterFor(tz).formatToParts(date)
   const get = (t: Intl.DateTimeFormatPartTypes) =>
     parseInt(parts.find(p => p.type === t)!.value, 10)
   let hour = get('hour')
@@ -54,32 +69,52 @@ export function fieldsInTz(date: Date, tz: string): ZonedFields {
   return { year: get('year'), month: get('month'), day: get('day'), hour }
 }
 
+/** The wall clock in `tz` at `ms`, read back as if it were UTC — minutes included. */
+function wallClockMs(ms: number, tz: string): number {
+  const parts = formatterFor(tz).formatToParts(new Date(ms))
+  const get = (t: Intl.DateTimeFormatPartTypes) =>
+    parseInt(parts.find(p => p.type === t)!.value, 10)
+  return Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'))
+}
+
 /**
- * Returns the UTC instant corresponding to `YYYY-MM-DD 00:00:00` in `tz`.
+ * The UTC instant of `YYYY-MM-DD HH:00` on the wall clock in `tz`.
  *
- * We can't just do `Date.UTC(...) - offsetMs` because tz offsets vary across
- * the year (DST). We compute the offset *at* the target moment by:
- *   1. Treating the input as if it were UTC midnight (a guess).
- *   2. Reading what that UTC instant looks like in `tz`.
- *   3. Computing the delta and shifting the guess by it.
- * One pass is enough for any tz that doesn't transition during a one-hour
- * window around midnight (DST jumps happen at 2-3am in most zones, so
- * single-pass is correct in practice).
+ * The offset is tried as it is a day before, at and a day after the moment,
+ * and the one that reads back as the asked-for time wins. Reading it only
+ * once, at UTC midnight, was an hour out on DST days east of UTC (Sydney,
+ * Auckland), and minutes were dropped, so India's midnight came out as
+ * 00:30. An hour that happens twice (clocks go back) starts at the first
+ * one; an hour that's skipped (clocks go forward) starts when the clocks
+ * jump, so it lasts no time.
+ */
+export function localTimeUtc(yyyymmdd: string, hour: number, tz: string): Date {
+  const [y, m, d] = yyyymmdd.split('-').map(n => parseInt(n, 10))
+  const wall = Date.UTC(y, m - 1, d, hour)
+  const candidates = [wall - 86_400_000, wall, wall + 86_400_000].map(
+    at => wall - (wallClockMs(at, tz) - at),
+  )
+  const exact = candidates.filter(t => wallClockMs(t, tz) === wall)
+  return new Date(exact.length > 0 ? Math.min(...exact) : Math.max(...candidates))
+}
+
+const midnights = new Map<string, number>()
+
+/**
+ * The UTC instant of `YYYY-MM-DD 00:00` in `tz` — see `localTimeUtc`. Kept
+ * once worked out: revenue asks for it once per charge, and a year can
+ * hold 100k of them on a few hundred days.
  */
 export function localMidnightUtc(yyyymmdd: string, tz: string): Date {
-  const [yStr, mStr, dStr] = yyyymmdd.split('-')
-  const y = parseInt(yStr, 10)
-  const m = parseInt(mStr, 10)
-  const d = parseInt(dStr, 10)
-
-  const guess = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0))
-  const seen = fieldsInTz(guess, tz)
-  // What the guess's UTC milliseconds-since-epoch would be if you read
-  // the *zoned* fields back as if they were UTC.
-  const seenAsUtc = Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour)
-  // Offset between the zoned reading and the UTC reading at this moment.
-  const offsetMs = seenAsUtc - guess.getTime()
-  return new Date(guess.getTime() - offsetMs)
+  const key = `${tz}|${yyyymmdd}`
+  let ms = midnights.get(key)
+  if (ms === undefined) {
+    ms = localTimeUtc(yyyymmdd, 0, tz).getTime()
+    // Plenty for every day of a few years in the zones in use.
+    if (midnights.size >= 20_000) midnights.clear()
+    midnights.set(key, ms)
+  }
+  return new Date(ms)
 }
 
 /** "YYYY-MM-DD" of `date` as observed in `tz`. */

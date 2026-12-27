@@ -1,13 +1,25 @@
 import { Logger, NotFoundException } from '@nestjs/common'
 import {
+  ConnectionNeedsSetupException,
   IntegrationReauthRequiredException,
   IntegrationUpstreamException,
 } from '../common/integration-errors'
 import { fmtOp, fmtUpstreamFailure, truncate } from '../common/log-helpers'
+import { chunk } from '../common/paginate'
 import type { BucketGranularity } from '../common/types'
 
 const DATA_BASE = 'https://analyticsdata.googleapis.com/v1beta'
 const logger = new Logger('GoogleAnalyticsDataClient')
+/** Date ranges GA accepts in one report. */
+const GA_MAX_DATE_RANGES = 4
+/** GA allows ten requests at once per property; leave room for the rest of the page. */
+const GA_PARALLEL_REPORTS = 4
+/**
+ * Most rows GA returns for one request. Reports keyed by day × source or by
+ * campaign grow with traffic (a year of a busy site is tens of thousands of
+ * rows); a smaller cap would silently drop whole days from the chart.
+ */
+const GA_MAX_ROWS = 250_000
 
 export type { BucketGranularity }
 
@@ -51,6 +63,8 @@ type ReportRow = {
 
 type Report = {
   rows?: ReportRow[]
+  /** Rows the full answer has — more than `rows.length` when the limit cut it. */
+  rowCount?: number
   metadata?: {
     currencyCode?: string
     schemaRestrictionResponse?: {
@@ -90,7 +104,18 @@ export class GoogleAnalyticsDataClient {
       body: JSON.stringify(body),
     })
     if (!res.ok) await this.throwForResponse(res, 'GA Data API error')
-    return (await res.json()) as Report
+    const report = (await res.json()) as Report
+    const got = report.rows?.length ?? 0
+    if (report.rowCount !== undefined && report.rowCount > got) {
+      logger.warn(
+        fmtOp('GA report cut at its row limit', {
+          connectionId: this.connectionId,
+          rows: got,
+          rowCount: report.rowCount,
+        }),
+      )
+    }
+    return report
   }
 
   async runRealtimeReport(
@@ -140,11 +165,33 @@ export class GoogleAnalyticsDataClient {
       dateRanges: [{ startDate: dateFrom, endDate: dateTo }],
       dimensions: [{ name: 'sessionSource' }, { name: timeDimension }],
       metrics: [{ name: 'totalUsers' }],
-      limit: 10000,
+      limit: GA_MAX_ROWS,
     })
     return (data.rows ?? []).map(row => ({
       source: row.dimensionValues![0].value,
       bucketKey: row.dimensionValues![1].value,
+      value: parseInt(row.metricValues![0].value, 10) || 0,
+    }))
+  }
+
+  /**
+   * Users per source over the whole range, counted once each. Adding up
+   * `fetchSourcesByBucket`'s days would count a returning user once per day.
+   */
+  async fetchSourcesTotals(
+    propertyId: string,
+    dateFrom: string,
+    dateTo: string,
+  ): Promise<{ source: string; value: number }[]> {
+    const data = await this.runReport(propertyId, {
+      dateRanges: [{ startDate: dateFrom, endDate: dateTo }],
+      dimensions: [{ name: 'sessionSource' }],
+      metrics: [{ name: 'totalUsers' }],
+      orderBys: [{ metric: { metricName: 'totalUsers' }, desc: true }],
+      limit: 1000,
+    })
+    return (data.rows ?? []).map(row => ({
+      source: row.dimensionValues![0].value,
       value: parseInt(row.metricValues![0].value, 10) || 0,
     }))
   }
@@ -175,11 +222,16 @@ export class GoogleAnalyticsDataClient {
       orderBys: [{ metric: { metricName: 'screenPageViews' }, desc: true }],
       limit: safeLimit,
     })
-    return (data.rows ?? []).map(row => ({
-      path: row.dimensionValues![0].value,
-      pageviews: parseInt(row.metricValues![0].value, 10) || 0,
-      visitors: parseInt(row.metricValues![1].value, 10) || 0,
-    }))
+    return (
+      (data.rows ?? [])
+        .map(row => ({
+          path: row.dimensionValues![0].value,
+          pageviews: parseInt(row.metricValues![0].value, 10) || 0,
+          visitors: parseInt(row.metricValues![1].value, 10) || 0,
+        }))
+        // On busy sites GA lumps the long tail into one "(other)" row — not a page.
+        .filter(row => row.path !== '(other)')
+    )
   }
 
   /**
@@ -229,7 +281,7 @@ export class GoogleAnalyticsDataClient {
       metrics: [{ name: 'advertiserAdCost' }, { name: 'advertiserAdClicks' }],
       orderBys: [{ metric: { metricName: 'advertiserAdCost' }, desc: true }],
       ...(currency ? { currencyCode: currency.toUpperCase() } : {}),
-      limit: 10000,
+      limit: GA_MAX_ROWS,
     })
     return {
       rows: (data.rows ?? [])
@@ -264,7 +316,7 @@ export class GoogleAnalyticsDataClient {
       ],
       metrics: [{ name: 'totalUsers' }],
       orderBys: [{ metric: { metricName: 'totalUsers' }, desc: true }],
-      limit: 10000,
+      limit: GA_MAX_ROWS,
     })
     return (data.rows ?? [])
       .map(row => ({
@@ -296,6 +348,62 @@ export class GoogleAnalyticsDataClient {
     }))
   }
 
+  /** Several metrics per day in one report, values in the order asked. */
+  async fetchMetricsByDay(
+    propertyId: string,
+    metricNames: string[],
+    dateFrom: string,
+    dateTo: string,
+  ): Promise<{ bucketKey: string; values: number[] }[]> {
+    const data = await this.runReport(propertyId, {
+      dateRanges: [{ startDate: dateFrom, endDate: dateTo }],
+      dimensions: [{ name: 'date' }],
+      metrics: metricNames.map(name => ({ name })),
+      limit: 10000,
+    })
+    return (data.rows ?? []).map(row => ({
+      bucketKey: row.dimensionValues?.[0]?.value ?? '',
+      values: metricNames.map((_, i) => parseFloat(row.metricValues?.[i]?.value ?? '0') || 0),
+    }))
+  }
+
+  /**
+   * Distinct visitors of each period, in order. People can't be added up from
+   * days, so each period is its own date range; GA takes four per report.
+   *
+   * With several ranges GA adds each row's range name as a dimension by
+   * itself, and refuses the report when it's asked for. With one range there's
+   * no name.
+   */
+  async fetchVisitorsByPeriod(
+    propertyId: string,
+    periods: { from: string; to: string }[],
+  ): Promise<number[]> {
+    const out = new Array<number>(periods.length).fill(0)
+    const reports = chunk(
+      periods.map((p, i) => ({ startDate: p.from, endDate: p.to, name: `p${i}` })),
+      GA_MAX_DATE_RANGES,
+    )
+    for (const batch of chunk(reports, GA_PARALLEL_REPORTS)) {
+      const results = await Promise.all(
+        batch.map(dateRanges =>
+          this.runReport(propertyId, {
+            dateRanges,
+            metrics: [{ name: 'totalUsers' }],
+          }),
+        ),
+      )
+      results.forEach((report, i) => {
+        for (const row of report.rows ?? []) {
+          const name = row.dimensionValues?.[0]?.value ?? batch[i][0].name
+          const index = Number(name.slice(1))
+          if (index in out) out[index] = parseInt(row.metricValues?.[0]?.value ?? '0', 10) || 0
+        }
+      })
+    }
+    return out
+  }
+
   private async throwForResponse(res: Response, context: string): Promise<never> {
     const body = await res.text().catch(() => '')
 
@@ -316,6 +424,25 @@ export class GoogleAnalyticsDataClient {
     }
 
     logger.warn(fmtUpstreamFailure(context, res.status, body, { connectionId: this.connectionId }))
+    // The sign-in still works but the selected property is gone (deleted, or
+    // the user's access to it was removed). Reconnecting won't bring it back;
+    // picking another property will.
+    if (
+      res.status === 404 ||
+      (res.status === 403 && /sufficient permissions for this property/i.test(body))
+    ) {
+      throw new ConnectionNeedsSetupException(
+        this.connectionId,
+        'The selected GA4 property no longer exists or this Google account lost access to it. Select another property.',
+      )
+    }
+    if (res.status === 429) {
+      throw new IntegrationUpstreamException(
+        'google_analytics',
+        this.connectionId,
+        `${context}: Google Analytics quota for this property is used up for now. Try again later.`,
+      )
+    }
     if (res.status === 401 || res.status === 403) {
       throw new IntegrationReauthRequiredException(
         'google_analytics',

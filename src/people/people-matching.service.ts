@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common'
+import { isMissingSchemaError } from '../common/schema-compat'
 import { PeopleRepository } from './people.repository'
 
 /**
@@ -253,6 +254,13 @@ export class PeopleMatchingService {
     // Delete the now-empty loser person rows.
     const { error: delErr } = await this.peopleRepository.deleteByIds(userId, losers)
     if (delErr) throw new Error(delErr.message)
+
+    // The survivor now has the losers' PostHog ids too, whose history its
+    // stored activity never read (theirs went with them): read it all again.
+    const { error: resetErr } = await this.peopleRepository.resetActivityState(userId, survivor)
+    if (resetErr && !isMissingSchemaError(resetErr)) {
+      this.logger.warn(`activity state reset after merge failed (${survivor}): ${resetErr.message}`)
+    }
 
     return survivor
   }

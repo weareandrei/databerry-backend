@@ -14,8 +14,9 @@ export function stripeCredentialTableForType(type: string): StripeCredentialTabl
   return null
 }
 
+// Never add a credential column here: rows go to the client (see `toCamel`).
 const CONNECTION_SELECT_WITH_JOINS =
-  '*, connections_webhook(webhook_id), connections_google_analytics(property_id, property_name), connections_vercel(project_name), connections_mcp(server_url, auth_type)'
+  '*, connections_webhook(webhook_id), connections_google_analytics(property_id, property_name), connections_vercel(project_name), connections_mcp(server_url, auth_type), connections_posthog(project_id, host), connections_stripe(stripe_account_id), connections_stripe_manual(stripe_account_id), connections_sentry(org_slug)'
 
 @Injectable()
 export class ConnectionsRepository {
@@ -286,28 +287,78 @@ export class ConnectionsRepository {
       .eq('connection_id', connectionId)
   }
 
-  insertOAuthCredential(row: {
-    connection_id: string
-    stripe_account_id: string
-    access_token: string
-    refresh_token: string | null
-    scope: string | null
-  }) {
-    return this.supabaseService.getClient().from('connections_stripe').insert(row)
-  }
-
-  /** Stripe Connect OAuth state (scripts/2026-12-oauth-context.sql). */
-  findStripeOAuthState(state: string) {
+  /** `*`: `push_notifications` only exists once scripts/2026-12-webhook-events.sql ran. */
+  findWebhookSettings(connectionId: string) {
     return this.supabaseService
       .getClient()
-      .from('stripe_oauth_state')
+      .from('connections_webhook')
       .select('*')
-      .eq('state', state)
+      .eq('connection_id', connectionId)
       .maybeSingle()
   }
 
-  deleteStripeOAuthState(state: string) {
-    return this.supabaseService.getClient().from('stripe_oauth_state').delete().eq('state', state)
+  updateWebhookPushNotifications(connectionId: string, pushNotifications: boolean) {
+    return this.supabaseService
+      .getClient()
+      .from('connections_webhook')
+      .update({ push_notifications: pushNotifications })
+      .eq('connection_id', connectionId)
+  }
+
+  findWebhookEvents(connectionId: string, limit: number) {
+    return this.supabaseService
+      .getClient()
+      .from('webhook_events')
+      .select('id, event, title, value, currency, properties, created_at')
+      .eq('connection_id', connectionId)
+      .order('created_at', { ascending: false })
+      .limit(limit)
+  }
+
+  countWebhookEventsSince(connectionId: string, sinceIso: string) {
+    return this.supabaseService
+      .getClient()
+      .from('webhook_events')
+      .select('id', { count: 'exact', head: true })
+      .eq('connection_id', connectionId)
+      .gte('created_at', sinceIso)
+  }
+
+  /** How many connections of these types the user has — for the plan's per-type cap. */
+  countByTypes(userId: string, types: string[]) {
+    return this.supabaseService
+      .getClient()
+      .from('connections')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId)
+      .in('type', types)
+  }
+
+  /** How many projects the user has — for the plan's project cap. */
+  countProjects(userId: string) {
+    return this.supabaseService
+      .getClient()
+      .from('projects')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId)
+  }
+
+  findAccountPlan(userId: string) {
+    return this.supabaseService
+      .getClient()
+      .from('accounts')
+      .select('plan_id, trial_ends_at')
+      .eq('user_id', userId)
+      .maybeSingle()
+  }
+
+  findPlanLimits(planId: string) {
+    return this.supabaseService
+      .getClient()
+      .from('subscriptions')
+      .select('name, max_projects, max_connections_per_type, allowed_connection_types, is_custom_plan')
+      .eq('id', planId)
+      .maybeSingle()
   }
 
   getManualApiKey(connectionId: string) {
@@ -364,6 +415,15 @@ export class ConnectionsRepository {
       .select('stripe_account_id')
       .eq('connection_id', connectionId)
       .maybeSingle()
+  }
+
+  /** Which of these Stripe accounts are test mode / sandboxes. */
+  findStripeAccountModes(stripeAccountIds: string[]) {
+    return this.supabaseService
+      .getClient()
+      .from('stripe_accounts')
+      .select('id, livemode')
+      .in('id', stripeAccountIds)
   }
 
   findCredentialContext(connectionId: string, table: StripeCredentialTable) {

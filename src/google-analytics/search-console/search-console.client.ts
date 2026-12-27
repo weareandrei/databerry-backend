@@ -30,11 +30,15 @@ export interface SearchQueryRow {
  *     (connected before it was added); the user must reconnect Google.
  *   - `api_disabled`  — the Search Console API isn't enabled in the Google
  *     Cloud project that owns Databerry's OAuth client (operator setup).
- *   - `other`         — anything else.
+ *   - `unauthorized`  — Google rejected the token (access revoked in the
+ *     Google account); the user must reconnect.
+ *   - `no_access`     — the token works but may not read this site (the
+ *     user was removed from the Search Console property).
+ *   - `other`         — anything else (quota, outage).
  */
 export class SearchConsoleError extends Error {
   constructor(
-    readonly kind: 'missing_scope' | 'api_disabled' | 'other',
+    readonly kind: 'missing_scope' | 'api_disabled' | 'unauthorized' | 'no_access' | 'other',
     readonly status: number,
     message: string,
   ) {
@@ -72,6 +76,8 @@ async function call<T>(token: string, path: string, init: RequestInit = {}): Pro
   if (res.status === 403 && (/SERVICE_DISABLED/.test(reason) || /has not been used|is disabled/i.test(message))) {
     throw new SearchConsoleError('api_disabled', res.status, message)
   }
+  if (res.status === 401) throw new SearchConsoleError('unauthorized', res.status, message)
+  if (res.status === 403) throw new SearchConsoleError('no_access', res.status, message)
   throw new SearchConsoleError('other', res.status, message)
 }
 

@@ -91,6 +91,27 @@ describe('encryption', () => {
         original.slice(secondDot)
       expect(() => decryptForUser(flipped, USER_A)).toThrow()
     })
+
+    it('refuses a truncated auth tag (Node would otherwise check only 4 bytes)', () => {
+      const [ivB64, tagB64, ctB64] = encryptForUser('something-sensitive', USER_A).slice(3).split('.')
+      const shortTag = Buffer.from(tagB64, 'base64url').subarray(0, 4).toString('base64url')
+      expect(() => decryptForUser(`v1:${ivB64}.${shortTag}.${ctB64}`, USER_A)).toThrow(/tag length/)
+    })
+
+    it('refuses an IV of the wrong size', () => {
+      const [, tagB64, ctB64] = encryptForUser('x', USER_A).slice(3).split('.')
+      const longIv = Buffer.alloc(16).toString('base64url')
+      expect(() => decryptForUser(`v1:${longIv}.${tagB64}.${ctB64}`, USER_A)).toThrow(/iv or tag length/)
+    })
+
+    it('decrypts values written before the tag length was pinned', () => {
+      // Same wire format as before: 12-byte IV, 16-byte tag — existing rows keep working.
+      const ct = encryptForUser('legacy-row', USER_A)
+      const [ivB64, tagB64] = ct.slice(3).split('.')
+      expect(Buffer.from(ivB64, 'base64url')).toHaveLength(12)
+      expect(Buffer.from(tagB64, 'base64url')).toHaveLength(16)
+      expect(decryptForUser(ct, USER_A)).toBe('legacy-row')
+    })
   })
 
   describe('format detection', () => {

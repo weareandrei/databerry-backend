@@ -91,6 +91,10 @@ const MASTER_KEY: Buffer = (() => {
  */
 const HKDF_SALT = Buffer.from('databerry-credential-encryption-v1', 'utf8')
 
+/** AES-GCM's standard IV size, and the full 128-bit auth tag. */
+const IV_BYTES = 12
+const TAG_BYTES = 16
+
 // ── Per-user key derivation ────────────────────────────────────────────────
 
 /**
@@ -132,8 +136,8 @@ export function encryptForUser(plaintext: string, userId: string): string {
     throw new Error('encryptForUser: plaintext must be a string')
   }
   const key = deriveUserKey(userId)
-  const iv = randomBytes(12)
-  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const iv = randomBytes(IV_BYTES)
+  const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES })
   const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
   const tag = cipher.getAuthTag()
   return [
@@ -169,8 +173,13 @@ export function decryptForUser(ciphertext: string, userId: string): string {
   const iv = Buffer.from(ivB64, 'base64url')
   const tag = Buffer.from(tagB64, 'base64url')
   const ct = Buffer.from(ctB64, 'base64url')
+  // Exact sizes: Node otherwise accepts a tag as short as 4 bytes, which
+  // makes a forged ciphertext far easier to get past the GCM check.
+  if (iv.length !== IV_BYTES || tag.length !== TAG_BYTES) {
+    throw new Error('decryptForUser: malformed v1 ciphertext (bad iv or tag length)')
+  }
   const key = deriveUserKey(userId)
-  const decipher = createDecipheriv('aes-256-gcm', key, iv)
+  const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES })
   decipher.setAuthTag(tag)
   const plaintext = Buffer.concat([decipher.update(ct), decipher.final()])
   return plaintext.toString('utf8')

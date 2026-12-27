@@ -45,6 +45,16 @@ export class ViewsRepository {
       .eq('user_id', userId)
   }
 
+  /** Views the user made, leaving out `types`. */
+  async countByUserExceptTypes(userId: string, types: readonly string[]) {
+    return this.supabaseService
+      .getClient()
+      .from('views')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId)
+      .not('type', 'in', `(${types.join(',')})`)
+  }
+
   async findPinnedWithValues(userId: string) {
     return this.applyViewListOrder(
       this.supabaseService

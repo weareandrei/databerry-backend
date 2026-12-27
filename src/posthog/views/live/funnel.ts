@@ -78,7 +78,13 @@ export function buildFunnelHogql(
   // string-AND-Date type mismatch. `toDateTime(...)` fixes windowFunnel's
   // refusal of `DateTime64`. The outer GROUP BY step returns ≤ steps.length
   // rows, so PostHog's default LIMIT never truncates it.
-  const query = `SELECT step, count() FROM (SELECT person_id, windowFunnel(${safeWindow})(toDateTime(${tzTs}), ${stepConds}) AS step FROM events WHERE ${tzDateRangeCondition(tz)} GROUP BY person_id) WHERE step > 0 GROUP BY step ORDER BY step`
+  //
+  // Only the steps' events are read: `windowFunnel` ignores every other
+  // event anyway, and without this filter a big project grouped every
+  // event of every visitor in the range by person (millions of rows) just
+  // to throw almost all of them away.
+  const stepList = steps.map((_, i) => `{step${i}}`).join(', ')
+  const query = `SELECT step, count() FROM (SELECT person_id, windowFunnel(${safeWindow})(toDateTime(${tzTs}), ${stepConds}) AS step FROM events WHERE event IN (${stepList}) AND ${tzDateRangeCondition(tz)} GROUP BY person_id) WHERE step > 0 GROUP BY step ORDER BY step`
   return { query, values }
 }
 

@@ -33,11 +33,8 @@ import { CheckoutSessionBody } from './billing.schemas'
  *     service, deduped by event id (`StripeEventLedger`). Handles subscription lifecycle events (created /
  *     updated / deleted) and updates `accounts.plan_id` accordingly.
  *
- * The webhook endpoint is under `/billing/` (not `/webhooks/`)
- * specifically so the Stripe Dashboard configuration for the
- * billing webhook is unambiguous — `/webhooks/stripe` is already
- * taken by the Connect webhook that listens to `charge.*` events
- * from users' own Stripe accounts.
+ * The webhook endpoint is under `/billing/` (not `/webhooks/`,
+ * which receives events about users' own tools).
  */
 @Controller('billing')
 export class BillingController {

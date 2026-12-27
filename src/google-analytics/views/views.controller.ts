@@ -1,6 +1,7 @@
 import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
 import { GoogleAnalyticsViewsService } from './views.service'
+import { parseBucketSize } from '../../common/validation/bucket-size'
 import type { AuthenticatedRequest } from '../../common/types'
 
 @UseGuards(SupabaseAuthGuard)
@@ -40,16 +41,20 @@ export class GoogleAnalyticsViewsController {
     @Query('dateTo') dateTo: string | undefined,
     @Query('mode') mode: 'daily' | 'weekly' | 'monthly' | undefined,
     @Query('tz') tz: string | undefined,
+    @Query('bucketSize') bucketSize: string | undefined,
     @Req() req: AuthenticatedRequest,
   ) {
+    const size = parseBucketSize(bucketSize)
+    // A day by the hour is the old `daily` mode.
     return this.gaViewsService.fetchChartData(
       connectionId,
       viewType,
       req.authUser.id,
       dateFrom,
       dateTo,
-      mode,
+      size === 'hour' ? 'daily' : mode,
       tz,
+      size === 'hour' ? undefined : size,
     )
   }
 }

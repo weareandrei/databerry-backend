@@ -4,6 +4,8 @@ export interface GoogleTokenResponse {
   access_token: string
   refresh_token?: string
   expires_in: number
+  /** Space-separated scopes the user actually granted. */
+  scope?: string
 }
 
 /**

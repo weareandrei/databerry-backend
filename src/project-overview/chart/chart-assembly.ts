@@ -39,7 +39,7 @@ import { healthFields } from '../provider-call'
  * single row matches `normalizeSource`'s own contract.
  */
 export function assignSourceRows(
-  buckets: Bucket[],
+  buckets: Pick<Bucket, 'gaKey' | 'phHourlyKey' | 'phDailyKey'>[],
   totals: number[],
   sources: Map<string, { label: string; color: string; value: number }>[],
   rows: GASourceRow[],

@@ -110,8 +110,8 @@ export class SchedulerService {
     const eventName = (row.views.config?.eventName as string | undefined) ?? ''
 
     if (!eventName) {
-      this.logger.warn(`  ⚠ No eventName in view config for view_id=${row.view_id}`)
-      return '0'
+      // Not a count of 0: leave the row unsynced rather than store a made-up zero.
+      throw new Error(`No eventName in view config for view_id=${row.view_id}`)
     }
 
     const ph = await this.posthogCredentialsService.getCredentials(connectionId)
@@ -145,7 +145,8 @@ export class SchedulerService {
       this.connectionsRepository,
       connectionId,
     )
-    if (!accountId) return '0'
+    // A connection with no Stripe account can't have earned 0: don't store one.
+    if (!accountId) throw new Error(`No Stripe account for connection ${connectionId}`)
 
     const productFilter = await getConnectionProductFilter(
       this.connectionsRepository,

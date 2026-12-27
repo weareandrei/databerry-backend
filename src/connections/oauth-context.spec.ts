@@ -83,7 +83,13 @@ describe('OAuthContextService', () => {
       assertProject: jest.fn(),
       getOwnedConnection: jest.fn().mockResolvedValue({ id: 'c1', type: 'calendly', project_id: null }),
     }
-    return { svc: new OAuthContextService(supabase as never, ownership as never), insert, ownership }
+    const planLimits = { assertCanAddConnection: jest.fn() }
+    return {
+      svc: new OAuthContextService(supabase as never, ownership as never, planLimits as never),
+      insert,
+      ownership,
+      planLimits,
+    }
   }
 
   it('falls back to a plain state insert when the context columns are missing', async () => {
@@ -107,5 +113,19 @@ describe('OAuthContextService', () => {
       returnTo: null,
     })
     expect(ownership.assertProject).toHaveBeenCalledWith('p1', 'u')
+  })
+
+  it('checks the plan for a new connection, but not for a reconnect', async () => {
+    const { svc, planLimits } = make([])
+    await svc.resolveStart('u', ['calendly'], { reconnectConnectionId: 'c1' })
+    expect(planLimits.assertCanAddConnection).not.toHaveBeenCalled()
+    await svc.resolveStart('u', ['calendly'], {})
+    expect(planLimits.assertCanAddConnection).toHaveBeenCalledWith('u', 'calendly')
+  })
+
+  it('refuses to start the OAuth flow when the plan is used up', async () => {
+    const { svc, planLimits } = make([])
+    planLimits.assertCanAddConnection.mockRejectedValue(new Error('PLAN_LIMIT_REACHED'))
+    await expect(svc.resolveStart('u', ['google_analytics'], {})).rejects.toThrow('PLAN_LIMIT_REACHED')
   })
 })

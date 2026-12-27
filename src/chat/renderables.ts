@@ -19,6 +19,8 @@
  * tools fall into that bucket).
  */
 
+import { minorUnits } from '../stripe/views/currency'
+
 export type Renderable =
   | StatRenderable
   | ChartRenderable
@@ -100,13 +102,16 @@ export function maybeRenderableFor(
 
 // ── Helpers ───────────────────────────────────────────────────────
 
-function fmtCents(cents: number): string {
+/** Stripe amounts are in the currency's smallest unit: yen have none, so ¥5,000 is 5000. */
+function fmtCents(cents: number, currency?: string | null): string {
+  const code = (currency || 'usd').toUpperCase()
+  const digits = Math.round(Math.log10(minorUnits(currency ?? 'usd')))
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
-    currency: 'USD',
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(cents / 100)
+    currency: code,
+    minimumFractionDigits: Math.min(digits, 2),
+    maximumFractionDigits: digits,
+  }).format(cents / minorUnits(currency ?? 'usd'))
 }
 
 function fmtInteger(n: number): string {
@@ -118,15 +123,28 @@ function fmtInteger(n: number): string {
  * `dateFrom`/`dateTo`. Returns undefined when neither is present so
  * the caller can omit the sublabel cleanly.
  */
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+/** "2026-10-01" → { day: "Oct 1", year: "2026" }; null when it isn't a date. */
+function datePieces(iso: string): { day: string; year: string } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso)
+  const month = m ? MONTHS[Number(m[2]) - 1] : undefined
+  return m && month ? { day: `${month} ${Number(m[3])}`, year: m[1]! } : null
+}
+
+/** "Oct 1 – Dec 23, 2026", in words people read, not ISO dates. */
 function fmtRange(input: Record<string, unknown>): string | undefined {
-  const from = input.dateFrom
-  const to = input.dateTo
-  if (typeof from === 'string' && typeof to === 'string' && from && to) {
-    return from === to ? from : `${from} → ${to}`
+  const from = typeof input.dateFrom === 'string' && input.dateFrom ? input.dateFrom : null
+  const to = typeof input.dateTo === 'string' && input.dateTo ? input.dateTo : null
+  const a = from ? datePieces(from) : null
+  const b = to ? datePieces(to) : null
+  if (a && b) {
+    if (from === to) return `${a.day}, ${a.year}`
+    return a.year === b.year ? `${a.day} – ${b.day}, ${b.year}` : `${a.day}, ${a.year} – ${b.day}, ${b.year}`
   }
-  if (typeof from === 'string' && from) return `from ${from}`
-  if (typeof to === 'string' && to) return `through ${to}`
-  return undefined
+  if (a) return `Since ${a.day}, ${a.year}`
+  if (b) return `Until ${b.day}, ${b.year}`
+  return from ?? to ?? undefined
 }
 
 /**
@@ -172,10 +190,11 @@ function stripeUnit(metric: string): 'currency' | 'count' | 'rate' {
 }
 
 const STRIPE_LABELS: Record<string, string> = {
-  stripe_gross_today: 'Gross volume today',
-  stripe_gross: 'Gross volume',
-  stripe_gross_week: 'Gross volume this week',
-  stripe_mrr: 'MRR',
+  // Called revenue everywhere else in the app.
+  stripe_gross_today: 'Revenue today',
+  stripe_gross: 'Revenue',
+  stripe_gross_week: 'Revenue this week',
+  stripe_mrr: 'Monthly subscriptions',
   stripe_active_subs: 'Active subscriptions',
   stripe_churn_rate: 'Churn rate',
 }
@@ -184,11 +203,11 @@ function stripeLabel(metric: string): string {
   return STRIPE_LABELS[metric] ?? metric
 }
 
-function fmtStripeScalar(rawValue: unknown, metric: string): string {
+function fmtStripeScalar(rawValue: unknown, metric: string, currency?: string | null): string {
   const num = typeof rawValue === 'number' ? rawValue : Number(rawValue)
   if (Number.isNaN(num)) return String(rawValue)
   const unit = stripeUnit(metric)
-  if (unit === 'currency') return fmtCents(num)
+  if (unit === 'currency') return fmtCents(num, currency)
   if (unit === 'rate') return `${(num * 100).toFixed(1)}%`
   return fmtInteger(num)
 }
@@ -202,12 +221,13 @@ function stripeMetricRenderable(
     metric?: string
     value?: string | number | null
     unavailable?: boolean
+    currency?: string | null
   } | null
   if (!r || r.unavailable || r.value == null || !r.metric) return null
   return {
     kind: 'stat',
     label: withSource(stripeLabel(r.metric), fmtSource(input, ctx)),
-    value: fmtStripeScalar(r.value, r.metric),
+    value: fmtStripeScalar(r.value, r.metric, r.currency),
     sublabel: fmtRange(input),
   }
 }
@@ -221,6 +241,7 @@ function stripeChartRenderable(
     metric?: string
     mode?: string
     points?: { label: string; value: number }[]
+    currency?: string | null
   } | null
   if (!r?.metric || !r.points || r.points.length === 0) return null
   const unit = stripeUnit(r.metric)
@@ -228,7 +249,7 @@ function stripeChartRenderable(
   // Frontend just plots the numbers it gets.
   const series =
     unit === 'currency'
-      ? r.points.map(p => ({ label: p.label, value: p.value / 100 }))
+      ? r.points.map(p => ({ label: p.label, value: p.value / minorUnits(r.currency ?? 'usd') }))
       : r.points
   return {
     kind: 'chart',
@@ -246,6 +267,7 @@ function stripeTopCustomersRenderable(
 ): Renderable | null {
   const r = result as {
     customers?: Array<{ name: string | null; amount: number; charges: number }>
+    currency?: string | null
   } | null
   const customers = r?.customers
   if (!customers || customers.length === 0) return null
@@ -257,7 +279,7 @@ function stripeTopCustomersRenderable(
     // mobile; matches the rough "feels like a top list" mental model.
     rows: customers.slice(0, 8).map(c => ({
       label: c.name ?? '(no name)',
-      value: fmtCents(c.amount),
+      value: fmtCents(c.amount, r?.currency),
     })),
   }
 }
@@ -306,7 +328,7 @@ const GA_LABELS: Record<string, string> = {
   ga_active_users: 'Active users (live)',
   ga_users_today: 'Users',
   ga_sessions_today: 'Sessions',
-  ga_pageviews_today: 'Pageviews',
+  ga_pageviews_today: 'Page views',
 }
 
 function gaMetricRenderable(

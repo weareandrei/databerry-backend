@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common'
 import {
   dateRangeValues,
   HOGQL_MAX_GROUP_ROWS,
+  HOGQL_MAX_ROWS,
   POSTHOG_SOURCE_EXPR,
   tzDateBucket,
   tzDateRangeCondition,
@@ -103,15 +104,20 @@ export async function fetchPosthogSourcesByBucket(
   // The BETWEEN bound also runs in `tz` (via the toTimeZone wrap inside
   // `tzDateBucket`) so a "today" range maps to the user's local day, not UTC.
   //
-  // Size: buckets × distinct sources. PostHog would silently cap this at
-  // 100 rows without an explicit LIMIT; ordering newest bucket first (then
-  // biggest source) means that if the ceiling is ever hit, what's dropped
+  // Size: buckets × distinct sources — a busy project over a long range
+  // passes 10,000 (365 days × 30 referrers), so this one asks for PostHog's
+  // own maximum. PostHog would silently cap it at 100 rows without a
+  // LIMIT; ordering newest bucket first (then biggest source) means that if the ceiling is ever hit, what's dropped
   // is the oldest buckets' long tail — never the newest bars.
-  const hogql = `SELECT ${timeExpr} AS bucket, ${POSTHOG_SOURCE_EXPR} AS src, ${AGG_EXPR[metric]} AS n FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY bucket, src ORDER BY bucket DESC, n DESC LIMIT ${HOGQL_MAX_GROUP_ROWS}`
+  const hogql = `SELECT ${timeExpr} AS bucket, ${POSTHOG_SOURCE_EXPR} AS src, ${AGG_EXPR[metric]} AS n FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY bucket, src ORDER BY bucket DESC, n DESC LIMIT ${HOGQL_MAX_ROWS}`
 
   try {
     const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
       results?: [unknown, string | null, number][]
+    }
+    if ((json.results?.length ?? 0) >= HOGQL_MAX_ROWS) {
+      // Oldest buckets were cut — say so in the logs rather than guess.
+      logger.warn(`PostHog sources query hit ${HOGQL_MAX_ROWS} rows; oldest buckets are incomplete`)
     }
     const rows: SourceBucketRow[] = []
     for (const [bucket, src, count] of json.results ?? []) {
@@ -127,6 +133,38 @@ export async function fetchPosthogSourcesByBucket(
     logger.error(`PostHog sources query failed: ${String(err)}`)
     // Rethrown: an empty result must not stand in for a failed query —
     // callers decide (and record connection health).
+    throw err
+  }
+}
+
+/**
+ * Unique visitors per first-touch source over the WHOLE range — the
+ * Sources panel. One `count(DISTINCT person_id)` per source, no time
+ * buckets: adding up per-day unique counts (what the panel used to do with
+ * `fetchPosthogSourcesByBucket`) counts someone who came on five days five
+ * times, so the panel's numbers ran above the chart's headline total. It
+ * also hit the 10,000-row ceiling on a busy project (days × sources) and
+ * silently dropped the oldest days. One row per source here; sources past
+ * `limit` are the long tail.
+ */
+export async function fetchPosthogSourcesTotals(
+  client: PosthogApiClient,
+  dateFrom: string,
+  dateTo: string,
+  logger: Logger,
+  tz: string = 'UTC',
+  limit: number = 1000,
+): Promise<{ source: string; value: number }[]> {
+  const safeLimit = Math.max(1, Math.min(HOGQL_MAX_GROUP_ROWS, Math.floor(limit)))
+  const hogql = `SELECT ${POSTHOG_SOURCE_EXPR} AS src, count(DISTINCT person_id) AS n FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY src ORDER BY n DESC LIMIT ${safeLimit}`
+
+  try {
+    const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
+      results?: [string | null, number | string][]
+    }
+    return (json.results ?? []).map(([src, n]) => ({ source: src ?? '', value: Number(n) || 0 }))
+  } catch (err) {
+    logger.error(`PostHog sources-totals query failed: ${String(err)}`)
     throw err
   }
 }
@@ -165,6 +203,105 @@ export async function fetchPosthogVisitorsTotal(
     logger.error(`PostHog visitors-total query failed: ${String(err)}`)
     // Rethrown: an empty result must not stand in for a failed query —
     // callers decide (and record connection health).
+    throw err
+  }
+}
+
+/**
+ * Distinct visitors of each period, in order. `periods` must be sorted and
+ * follow on from each other. Someone who came on three days of a week counts
+ * once in that week, which adding up days can't give.
+ */
+export async function fetchPosthogVisitorsByPeriod(
+  client: PosthogApiClient,
+  periods: { from: string; to: string }[],
+  logger: Logger,
+  tz: string = 'UTC',
+): Promise<number[]> {
+  if (periods.length === 0) return []
+  const range = dateRangeValues(periods[0].from, periods[periods.length - 1].to)
+  const day = tzDateBucket(tz)
+  // The first period that ends on or after the day; the last is the default.
+  const ends: Record<string, string> = {}
+  const branches = periods.slice(0, -1).map((p, i) => {
+    ends[`end${i}`] = p.to
+    return `${day} <= toDate({end${i}}), ${i}, `
+  })
+  const bucket = branches.length ? `multiIf(${branches.join('')}${periods.length - 1})` : '0'
+  const hogql = `SELECT ${bucket} AS bucket, count(DISTINCT person_id) FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY bucket ORDER BY bucket LIMIT ${HOGQL_MAX_GROUP_ROWS}`
+
+  try {
+    const json = (await client.queryHogql(hogql, { ...ends, ...range })) as {
+      results?: [number | string, number][]
+    }
+    const out = new Array<number>(periods.length).fill(0)
+    for (const [index, count] of json.results ?? []) {
+      if (Number(index) in out) out[Number(index)] = Number(count) || 0
+    }
+    return out
+  } catch (err) {
+    logger.error(`PostHog visitors-by-period query failed: ${String(err)}`)
+    throw err
+  }
+}
+
+/** Distinct visitors per day, keyed `YYYY-MM-DD` in `tz`. */
+export async function fetchPosthogVisitorsByDay(
+  client: PosthogApiClient,
+  dateFrom: string,
+  dateTo: string,
+  logger: Logger,
+  tz: string = 'UTC',
+): Promise<{ bucketKey: string; value: number }[]> {
+  const hogql = `SELECT ${tzDateBucket(tz)} AS bucket, count(DISTINCT person_id) FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY bucket ORDER BY bucket DESC LIMIT ${HOGQL_MAX_GROUP_ROWS}`
+
+  try {
+    const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
+      results?: [unknown, number][]
+    }
+    return (json.results ?? []).map(([bucket, count]) => ({
+      bucketKey: normalizeBucketKey(bucket),
+      value: Number(count) || 0,
+    }))
+  } catch (err) {
+    logger.error(`PostHog visitors-by-day query failed: ${String(err)}`)
+    throw err
+  }
+}
+
+/**
+ * Sessions per day and the seconds they lasted together. A session runs from
+ * its first to its last pageview (the same rule as the Users tab) and counts
+ * on the day it started.
+ */
+export async function fetchPosthogSessionTimeByDay(
+  client: PosthogApiClient,
+  dateFrom: string,
+  dateTo: string,
+  logger: Logger,
+  tz: string = 'UTC',
+): Promise<{ bucketKey: string; sessions: number; seconds: number }[]> {
+  const sessions =
+    `SELECT ifNull(toString(properties.$session_id), '') AS sid, ` +
+    `min(timestamp) AS first_ts, max(timestamp) AS last_ts ` +
+    `FROM events WHERE event = '$pageview' AND ${tzDateRangeCondition(tz)} GROUP BY sid`
+  const hogql =
+    `SELECT ${tzDateBucket(tz, 'first_ts')} AS bucket, count() AS sessions, ` +
+    `sum(dateDiff('second', first_ts, last_ts)) AS seconds ` +
+    `FROM (${sessions}) WHERE sid != '' ` +
+    `GROUP BY bucket ORDER BY bucket DESC LIMIT ${HOGQL_MAX_GROUP_ROWS}`
+
+  try {
+    const json = (await client.queryHogql(hogql, dateRangeValues(dateFrom, dateTo))) as {
+      results?: [unknown, number, number][]
+    }
+    return (json.results ?? []).map(([bucket, count, seconds]) => ({
+      bucketKey: normalizeBucketKey(bucket),
+      sessions: Number(count) || 0,
+      seconds: Number(seconds) || 0,
+    }))
+  } catch (err) {
+    logger.error(`PostHog session-time query failed: ${String(err)}`)
     throw err
   }
 }
@@ -246,15 +383,18 @@ export async function fetchPosthogEventCountByBucket(
 }
 
 /**
- * Returns up to 200 distinct event names seen recently — used by the Settings conversion-event dropdown.
+ * Event names defined in the project (up to 1,000, across pages) — used by
+ * the Settings conversion-event dropdown and the chat tools. One page of 200
+ * used to be all we read, so a big project's sign-up event could be missing.
  */
 export async function listPosthogEventNames(
   client: PosthogApiClient,
   logger: Logger,
 ): Promise<string[]> {
   try {
-    const json = await client.getEventDefinitions()
-    return (json.results ?? []).map(r => r.name)
+    const json = await client.getAllEventDefinitions()
+    if (json.truncated) logger.warn(`PostHog has more than ${json.results.length} event definitions — list cut there`)
+    return json.results.map(r => r.name)
   } catch (err) {
     logger.warn(`PostHog event definitions fetch error: ${String(err)}`)
     // Rethrown: an empty result must not stand in for a failed query —

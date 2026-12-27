@@ -1,6 +1,9 @@
 import { BadRequestException } from '@nestjs/common'
 import { isDateStr, todayInTz, validTzOrUtc } from './tz'
 
+/** Longest range a widget may ask for — PostHog's own cap (`HOGQL_MAX_RANGE_DAYS`). */
+export const MAX_VIEW_RANGE_DAYS = 731
+
 /**
  * Shared preamble for every per-integration `fetchLiveValue` (Stripe,
  * PostHog, Calendly, GA). Each one used to inline the same recipe:
@@ -41,7 +44,9 @@ export interface ViewFetchContext {
  *
  * Dates must be strict `YYYY-MM-DD` (and real dates): they end up in
  * provider queries, so anything else is rejected with a 400 here rather
- * than escaped downstream.
+ * than escaped downstream. A reversed range or one longer than
+ * `MAX_VIEW_RANGE_DAYS` is a 400 too (it used to read as an empty widget,
+ * or a 500 from PostHog's own cap).
  */
 export function buildViewFetchContext(
   dateFrom?: string,
@@ -54,6 +59,14 @@ export function buildViewFetchContext(
   }
   if (dateTo !== undefined && !isDateStr(dateTo)) {
     throw new BadRequestException('dateTo must be YYYY-MM-DD')
+  }
+  // Only when both are given: a lone `dateTo` (retention) may sit before today.
+  if (dateFrom !== undefined && dateTo !== undefined) {
+    if (dateFrom > dateTo) throw new BadRequestException('dateFrom must not be after dateTo')
+    const days = (Date.parse(`${dateTo}T00:00:00Z`) - Date.parse(`${dateFrom}T00:00:00Z`)) / 86_400_000 + 1
+    if (days > MAX_VIEW_RANGE_DAYS) {
+      throw new BadRequestException(`The range can't be longer than ${MAX_VIEW_RANGE_DAYS} days`)
+    }
   }
   const from = dateFrom ?? todayInTz(safeTz)
   const to = dateTo ?? from

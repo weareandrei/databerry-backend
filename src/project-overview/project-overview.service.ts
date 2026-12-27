@@ -7,26 +7,47 @@ import { StripeRepository } from '../stripe/stripe.repository'
 import { ProjectsRepository } from '../projects/projects.repository'
 import { ProjectSettingsService } from '../project-settings/project-settings.service'
 import { GoogleAnalyticsOAuthService } from '../google-analytics/connection/oauth'
+import { SentryViewsService } from '../sentry/views/views.service'
+import { ShortCache } from '../common/short-cache'
+import type { ComparePeriod, Period } from '../common/periods'
+import type { DayBucketSize } from '../common/types'
 import { getPosthogCredentials, PosthogCredentialsService } from '../posthog/connection/credentials'
 import { PosthogApiClient } from '../posthog/posthog-api.client'
 import { listPosthogEventNames } from '../posthog/views/live/sources'
 import type {
   BucketSourceMap,
   ChartFetchContext,
+  OverviewBestDaysResponse,
   OverviewChartResponse,
   OverviewCountriesResponse,
+  OverviewInsight,
+  OverviewInsightsResponse,
+  OverviewJourneyResponse,
   OverviewMode,
+  OverviewNumberMetric,
+  OverviewNumbersResponse,
   OverviewPagesResponse,
   OverviewSourcesResponse,
+  OverviewSubscriptionsResponse,
   OverviewUsersResponse,
+  PeriodFetchContext,
   PrimaryMetric,
   SecondaryMetric,
   TrafficProvider,
+  WorkspaceTotals,
+  WorkspaceTotalsWithPrevious,
 } from './overview-types'
 import { callProvider, type OverviewDeps } from './provider-call'
 import { buildBuckets, granularity } from './chart/buckets'
 import { buildChartResponse } from './chart/chart-assembly'
 import { accumulatePrimaryMetric, accumulateSecondaryMetric } from './chart/chart-metrics'
+import { fetchPeriodChart } from './chart/period-chart'
+import { whyUnavailable } from './chart/unavailable-reason'
+import { fetchInsights } from './insights/fetch-insights'
+import { fetchJourney } from './journey'
+import { fetchOverviewNumbers } from './numbers'
+import { fetchBestDays } from './revenue/best-days'
+import { fetchSubscriptions } from './revenue/subscriptions'
 import { fetchVisitorsTotal } from './traffic/traffic-metrics'
 import {
   fetchCountriesPanel,
@@ -35,7 +56,7 @@ import {
   fetchUsersPanel,
 } from './traffic/traffic-panels'
 import { fetchCampaignsPanel, type OverviewCampaignsResponse } from './campaigns/campaigns-panel'
-import { fetchWorkspaceTotals } from './workspace-totals'
+import { fetchWorkspaceTotals, fetchWorkspaceTotalsWithPrevious } from './workspace-totals'
 
 // The response / metric types live in `overview-types.ts`; re-exported so
 // the controller (and anything else importing from the service) keeps its
@@ -58,6 +79,9 @@ export type {
   OverviewUsersResponse,
 } from './overview-types'
 
+/** Insights cost many calls and change slowly. */
+const INSIGHTS_TTL_MS = 5 * 60_000
+
 /**
  * Orchestrates the project overview endpoints. The heavy lifting lives
  * next door:
@@ -65,12 +89,15 @@ export type {
  *   - `traffic/`    — GA / PostHog fetchers and the panel endpoints
  *   - `revenue/`    — Stripe revenue merged across connections
  *   - `campaigns/`  — ad spend, visitors and revenue per campaign
+ *   - `insights/`   — what's worth knowing across all projects
+ *   - `numbers.ts`, `journey.ts` — headline numbers, visitors → customers
  *   - `workspace-totals.ts` — hub-home greeting totals
  */
 @Injectable()
 export class ProjectOverviewService {
   private readonly logger = new Logger(ProjectOverviewService.name)
   private readonly deps: OverviewDeps
+  private readonly insights = new ShortCache<OverviewInsight[]>(INSIGHTS_TTL_MS)
 
   constructor(
     private readonly supabaseService: SupabaseService,
@@ -82,6 +109,7 @@ export class ProjectOverviewService {
     private readonly gaOAuthService: GoogleAnalyticsOAuthService,
     private readonly health: ConnectionHealthService,
     private readonly scope: ConnectionScopeService,
+    private readonly sentryViews: SentryViewsService,
   ) {
     this.deps = {
       logger: this.logger,
@@ -199,18 +227,167 @@ export class ProjectOverviewService {
         ? await fetchVisitorsTotal(this.deps, ctx.provider, dateFrom, dateTo, tz, ctx)
         : undefined
 
-    return buildChartResponse({
-      buckets,
-      byBucketTotal,
-      byBucketSources,
-      bySecondary,
-      totalSecondary,
-      totalPrimaryOverride,
-      primaryUnavailable,
-      secondaryUnavailable,
-      provider,
-      trafficStatus: ctx.trafficStatus,
-    })
+    const hourly = gran === 'hourly'
+    const [primaryReason, secondaryReason] = await Promise.all([
+      primaryUnavailable ? whyUnavailable(this.deps, ctx, primaryMetric, hourly) : undefined,
+      secondaryUnavailable && secondaryMetric
+        ? whyUnavailable(this.deps, ctx, secondaryMetric, hourly)
+        : undefined,
+    ])
+
+    return {
+      ...buildChartResponse({
+        buckets,
+        byBucketTotal,
+        byBucketSources,
+        bySecondary,
+        totalSecondary,
+        totalPrimaryOverride,
+        primaryUnavailable,
+        secondaryUnavailable,
+        provider,
+        trafficStatus: ctx.trafficStatus,
+      }),
+      ...(primaryReason ? { primaryUnavailableReason: primaryReason } : {}),
+      ...(secondaryReason ? { secondaryUnavailableReason: secondaryReason } : {}),
+    }
+  }
+
+  /**
+   * What the day / week / month fetchers need. Reading the settings first is
+   * also the check that the project is the user's.
+   */
+  private async periodContext(
+    userId: string,
+    projectId: string,
+    tz: string,
+  ): Promise<PeriodFetchContext> {
+    const projectSettings = await this.projectSettingsService.get(projectId, userId)
+    const provider = await this.pickTrafficProvider(userId, projectId)
+    return { userId, projectId, tz, provider, projectSettings, trafficStatus: null }
+  }
+
+  /** The chart with `bucketSize` instead of `mode` — see `fetchPeriodChart`. */
+  async fetchPeriodChart(
+    userId: string,
+    projectId: string,
+    range: Period,
+    bucketSize: DayBucketSize,
+    primaryMetric: PrimaryMetric,
+    secondaryMetric: SecondaryMetric,
+    tz: string,
+  ): Promise<OverviewChartResponse> {
+    this.logger.log(
+      `fetchPeriodChart  projectId=${projectId} ${bucketSize} ${range.from}→${range.to}  primary=${primaryMetric} secondary=${secondaryMetric ?? 'none'} tz=${tz}`,
+    )
+    const ctx = await this.periodContext(userId, projectId, tz)
+    return fetchPeriodChart(this.deps, ctx, range, bucketSize, primaryMetric, secondaryMetric)
+  }
+
+  /**
+   * One day by the hour (`bucketSize=hour`): the `daily` mode's 24 columns,
+   * with the hours still to come marked `future` and the current one
+   * `partial`, like the day / week / month grid does with days.
+   */
+  async fetchHourChart(
+    userId: string,
+    projectId: string,
+    day: string,
+    primaryMetric: PrimaryMetric,
+    secondaryMetric: SecondaryMetric,
+    tz: string,
+    now: Date = new Date(),
+  ): Promise<OverviewChartResponse> {
+    const chart = await this.fetchChart(userId, projectId, day, day, 'daily', primaryMetric, secondaryMetric, tz)
+    // The same wall-clock hours the chart was built on (see `buildBuckets`).
+    const hours = buildBuckets('daily', day, day, tz)
+    return {
+      ...chart,
+      buckets: chart.buckets.map((b, h) => {
+        const { start, end } = hours[h]
+        if (start.getTime() > now.getTime()) return { ...b, total: 0, bySource: [], secondary: null, future: true as const }
+        if (end.getTime() > now.getTime()) return { ...b, partial: true as const }
+        return b
+      }),
+    }
+  }
+
+  /** Headline numbers next to the days before — see `numbers.ts`. */
+  async fetchNumbers(
+    userId: string,
+    projectId: string,
+    range: Period,
+    metrics: readonly OverviewNumberMetric[],
+    tz: string,
+    period?: ComparePeriod,
+  ): Promise<OverviewNumbersResponse> {
+    this.logger.log(
+      `fetchNumbers  projectId=${projectId} ${range.from}→${range.to}  ${metrics.join(',')} tz=${tz}`,
+    )
+    const ctx = await this.periodContext(userId, projectId, tz)
+    return fetchOverviewNumbers(this.deps, ctx, range, metrics, period)
+  }
+
+  /** Visitors → signups → first-time customers — see `journey.ts`. */
+  async fetchJourney(
+    userId: string,
+    projectId: string,
+    range: Period,
+    tz: string,
+  ): Promise<OverviewJourneyResponse> {
+    this.logger.log(`fetchJourney  projectId=${projectId} ${range.from}→${range.to} tz=${tz}`)
+    const ctx = await this.periodContext(userId, projectId, tz)
+    return fetchJourney(this.deps, ctx, range)
+  }
+
+  /** Monthly revenue, subscribers and best customers — see `revenue/subscriptions.ts`. */
+  async fetchSubscriptions(
+    userId: string,
+    projectId: string,
+    range: Period,
+    tz: string,
+  ): Promise<OverviewSubscriptionsResponse> {
+    this.logger.log(`fetchSubscriptions  projectId=${projectId} ${range.from}→${range.to} tz=${tz}`)
+    await this.projectSettingsService.get(projectId, userId)
+    return fetchSubscriptions(this.deps, userId, projectId, range, tz)
+  }
+
+  /** The days with the most revenue — see `revenue/best-days.ts`. */
+  async fetchBestDays(
+    userId: string,
+    projectId: string,
+    range: Period,
+    limit: number,
+    tz: string,
+  ): Promise<OverviewBestDaysResponse> {
+    this.logger.log(`fetchBestDays  projectId=${projectId} ${range.from}→${range.to} tz=${tz}`)
+    await this.projectSettingsService.get(projectId, userId)
+    return fetchBestDays(this.deps, userId, projectId, range, limit, tz)
+  }
+
+  /** What's worth knowing across all projects — see `insights/`. Kept for a few minutes. */
+  async fetchInsights(
+    userId: string,
+    range: Period,
+    tz: string,
+    period?: ComparePeriod,
+  ): Promise<OverviewInsightsResponse> {
+    const insights = await this.insights.get(
+      [userId, range.from, range.to, tz, period ?? ''].join('|'),
+      () => {
+        this.logger.log(`fetchInsights  ${range.from}→${range.to} tz=${tz}`)
+        return fetchInsights(
+          this.deps,
+          this.projectsRepository,
+          this.sentryViews,
+          userId,
+          range,
+          tz,
+          period,
+        )
+      },
+    )
+    return { insights }
   }
 
   /** Workspace-level greeting totals for the hub home page — see `workspace-totals.ts`. */
@@ -219,7 +396,7 @@ export class ProjectOverviewService {
     dateFrom: string,
     dateTo: string,
     tz: string = 'UTC',
-  ): Promise<{ totalVisitors: number; totalRevenue: number; revenueCurrency: string | null }> {
+  ): Promise<WorkspaceTotals> {
     return fetchWorkspaceTotals(
       this.deps,
       this.projectsRepository,
@@ -228,6 +405,25 @@ export class ProjectOverviewService {
       dateFrom,
       dateTo,
       tz,
+    )
+  }
+
+  /** The same, next to as many days before — see `comparisonPeriod`. */
+  async fetchWorkspaceTotalsWithPrevious(
+    userId: string,
+    range: Period,
+    tz: string,
+    period?: ComparePeriod,
+  ): Promise<WorkspaceTotalsWithPrevious> {
+    return fetchWorkspaceTotalsWithPrevious(
+      this.deps,
+      this.projectsRepository,
+      (u, p, preferred) => this.pickTrafficProvider(u, p, preferred),
+      userId,
+      range.from,
+      range.to,
+      tz,
+      period,
     )
   }
 

@@ -1,5 +1,6 @@
 import type { BucketGranularity } from '../../google-analytics/google-analytics-data.client'
-import { dateStrInTz, gaDateHourKeyInTz, localMidnightUtc, phHourlyKeyInTz } from '../../common/tz'
+import { addDaysToDateStr, localMidnightUtc, localTimeUtc } from '../../common/tz'
+import { DAY_LABELS, MONTH_LABELS } from '../../common/periods'
 import type { Bucket, OverviewMode } from '../overview-types'
 
 function pad2(n: number): string {
@@ -11,9 +12,6 @@ function fmtHourLabel(h: number): string {
   const hour12 = h === 0 ? 12 : h > 12 ? h - 12 : h
   return `${hour12}${suffix}`
 }
-
-const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
-const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
 /**
  * Build the fixed bucket grid for the requested period, in `tz`.
@@ -32,24 +30,25 @@ export function buildBuckets(
   const buckets: Bucket[] = []
 
   if (mode === 'daily') {
-    // 24 hourly buckets on dateFrom, each one hour wide, anchored at the
-    // user-local midnight in `tz`. We add `h * 3600 * 1000` rather than
-    // `setUTCHours(h)` because DST transitions inside the day would skew an
-    // hour-of-day setter; epoch-ms math is unambiguous.
-    const startUtc = localMidnightUtc(dateFrom, tz)
+    // 24 columns, one per hour on the user's wall clock. Each runs from that
+    // hour to the next one in `tz`, and its keys are written from the hour
+    // itself: on a DST day counting 24 hours on from midnight put every bar
+    // after the clock change under the wrong label (and dropped 11pm, or
+    // showed the next day's midnight, as the day had 25 or 23 hours).
+    // GA and PostHog key an hour that happens twice once, so it's one
+    // two-hour column; an hour the clocks skip is an empty one.
+    const ymd = dateFrom.replaceAll('-', '')
+    const starts = Array.from({ length: 24 }, (_, h) => localTimeUtc(dateFrom, h, tz))
+    starts.push(localMidnightUtc(addDaysToDateStr(dateFrom, 1), tz))
     for (let h = 0; h < 24; h++) {
-      const bs = new Date(startUtc.getTime() + h * 3600_000)
-      const be = new Date(bs.getTime() + 3600_000)
       buckets.push({
-        // h here is the *user-local* hour (0..23) by construction, since bs
-        // is N hours past local midnight in tz. fmtHourLabel(h) is correct.
         label: fmtHourLabel(h),
-        start: bs,
-        end: be,
-        gaKey: gaDateHourKeyInTz(bs, tz),
-        phHourlyKey: phHourlyKeyInTz(bs, tz),
-        phDailyKey: dateStrInTz(bs, tz),
-        unix: Math.floor(bs.getTime() / 1000),
+        start: starts[h],
+        end: starts[h + 1],
+        gaKey: `${ymd}${pad2(h)}`,
+        phHourlyKey: `${dateFrom}T${pad2(h)}:00:00`,
+        phDailyKey: dateFrom,
+        unix: Math.floor(starts[h].getTime() / 1000),
       })
     }
     return buckets

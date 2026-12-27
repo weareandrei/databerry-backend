@@ -3,8 +3,9 @@ process.env.ENCRYPTION_KEY ??= '0123456789abcdef0123456789abcdef0123456789abcdef
 
 import { IntegrationReauthRequiredException } from '../../common/integration-errors'
 import { decodeUrlValue, isPaidMedium } from '../../posthog/views/live/campaigns'
+import { minorUnits } from '../../stripe/views/currency'
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { fetchCampaignsPanel, minorUnits } =
+const { fetchCampaignsPanel } =
   require('./campaigns-panel') as typeof import('./campaigns-panel')
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
@@ -20,6 +21,10 @@ function setup(opts: {
   stripe?: boolean
   gaResponse?: () => Response
   gaToken?: jest.Mock
+  /** GA Admin's Google Ads links for the property (null = Admin API fails). */
+  adsLinked?: boolean | null
+  /** PostHog knows none of the payers. */
+  noPersons?: boolean
 }) {
   const health = {
     markOk: jest.fn().mockResolvedValue(undefined),
@@ -35,6 +40,10 @@ function setup(opts: {
     const url = String(input)
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>
     requests.push({ url, body })
+    if (url.includes('analyticsadmin')) {
+      if (opts.adsLinked === null) return json({ error: {} }, 500)
+      return json(opts.adsLinked ? { googleAdsLinks: [{ name: 'properties/p1/googleAdsLinks/1' }] } : {})
+    }
     if (url.includes('analyticsdata')) {
       if (opts.gaResponse) return opts.gaResponse()
       const metric = body.metrics[0].name
@@ -57,7 +66,9 @@ function setup(opts: {
     }
     return json({
       results: body.query.query.includes('FROM persons')
-        ? [
+        ? opts.noPersons
+          ? []
+          : [
             ['paid@x.co', '', '', 0], // older duplicate that knows nothing
             ['paid@x.co', '111', '', 1],
             ['organic@x.co', '', '', 0],
@@ -208,6 +219,51 @@ describe('fetchCampaignsPanel', () => {
     const res = await setup({}).run()
     expect(res.campaigns).toEqual([])
     expect(res.sources.visitors).toMatchObject({ provider: null, status: 'not_connected' })
+  })
+})
+
+describe('fetchCampaignsPanel: missing cost or revenue data', () => {
+  const noCosts = () => json({ rows: [gaRow(['(not set)', '(direct)'], ['0', '0'])], metadata: { currencyCode: 'QAR' } })
+
+  it('no Google Ads link: spend is "no data", not 0', async () => {
+    const { run } = setup({ ga: true, posthog: true, stripe: true, gaResponse: noCosts, adsLinked: false })
+    const res = await run()
+    expect(res.sources.spend).toEqual({ connectionId: 'ga', status: 'no_ads_link' })
+    expect(res.totals.spend).toBeNull()
+    expect(res.campaigns.every(c => c.spend === null)).toBe(true)
+  })
+
+  it('linked to Google Ads but nothing spent in the range: a real 0', async () => {
+    const { run } = setup({ ga: true, posthog: true, stripe: true, gaResponse: noCosts, adsLinked: true })
+    const res = await run()
+    expect(res.sources.spend.status).toBe('ok')
+    expect(res.totals.spend).toBe(0)
+  })
+
+  it("can't tell whether Ads is linked: shows what GA said", async () => {
+    const { run } = setup({ ga: true, posthog: true, gaResponse: noCosts, adsLinked: null })
+    expect((await run()).sources.spend.status).toBe('ok')
+  })
+
+  it('no payer found in PostHog: revenue is unknown, not 0 per campaign', async () => {
+    const { run } = setup({ ga: true, posthog: true, stripe: true, noPersons: true })
+    const res = await run()
+    expect(res.sources.revenue).toEqual({ connectionId: 'ph', status: 'unmatched' })
+    expect(res.totals.revenue).toBeNull()
+    // Spend still shows; revenue stays empty so no "ads lose money" can be drawn.
+    expect(res.campaigns[0]).toMatchObject({ spend: 1000, revenue: null })
+  })
+
+  it('hundreds of campaigns: totals cover all, the widget gets the top 200', async () => {
+    const many = Array.from({ length: 450 }, (_, i) => gaRow([String(1000 + i), `Campaign ${i}`], [String(i + 1), '1']))
+    const { run } = setup({
+      ga: true,
+      gaResponse: () => json({ rows: many, metadata: { currencyCode: 'USD' } }),
+    })
+    const res = await run()
+    expect(res.campaigns).toHaveLength(200)
+    expect(res.campaigns[0].spend).toBe(450)
+    expect(res.totals.spend).toBe((450 * 451) / 2)
   })
 })
 

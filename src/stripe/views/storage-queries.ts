@@ -116,6 +116,40 @@ export async function getAccountDefaultCurrency(
 }
 
 /**
+ * Why an account's stored numbers may be incomplete, for tiles to say so
+ * instead of showing a bare 0:
+ *   - `importing`: the first 90-day import hasn't finished (or failed and
+ *     is being retried) — totals cover only what's in so far;
+ *   - `missingPermissions`: resources the key can't read (see
+ *     `ensure-synced.helper.ts`), e.g. 'subscriptions' → MRR can't be known.
+ * Never throws; unknown reads as "nothing wrong".
+ */
+export interface AccountDataState {
+  importing: boolean
+  missingPermissions: string[]
+}
+
+export async function getAccountDataState(
+  stripeRepo: StripeRepository,
+  stripeAccountId: string,
+): Promise<AccountDataState> {
+  const [info, missing] = await Promise.all([
+    stripeRepo.findBackfillInfo(stripeAccountId),
+    stripeRepo.findMissingPermissions(stripeAccountId),
+  ])
+  if (missing.error && !isMissingColumnError(missing.error)) {
+    logger.warn(`stripe_accounts missing_permissions read failed: ${missing.error.message}`)
+  }
+  const status = (info.data?.backfill_status as string | null) ?? null
+  return {
+    importing: !info.error && !!info.data && status !== 'complete',
+    missingPermissions: missing.error
+      ? []
+      : ((missing.data?.missing_permissions as string[] | null) ?? []),
+  }
+}
+
+/**
  * Every succeeded charge for an account over [dateFrom, dateTo] (inclusive
  * both ends, local dates in `tz`), paged through in full. When
  * `productIds` is non-empty, reads line items for those products instead
@@ -287,10 +321,10 @@ export async function fetchTopCustomers(
   dateTo: string,
   limit = 10,
   tz: string = 'UTC',
-): Promise<TopCustomerRow[]> {
+): Promise<{ customers: TopCustomerRow[]; currency: string | null }> {
   // Same rows (paged, product-filtered, primary currency only) as the
   // revenue tiles, so the list always agrees with them.
-  const { rows } = await fetchAccountCharges(
+  const { rows, currency } = await fetchAccountCharges(
     stripeRepo,
     stripeAccountId,
     dateFrom,
@@ -305,7 +339,7 @@ export async function fetchTopCustomers(
     sumByCustomer.set(r.customerId, (sumByCustomer.get(r.customerId) ?? 0) + r.amount)
   }
 
-  if (sumByCustomer.size === 0) return []
+  if (sumByCustomer.size === 0) return { customers: [], currency }
 
   const ranked = Array.from(sumByCustomer.entries())
     .sort((a, b) => b[1] - a[1])
@@ -331,7 +365,7 @@ export async function fetchTopCustomers(
     })
   }
 
-  return ranked.map(([customerId, amountCents]) => {
+  const customers = ranked.map(([customerId, amountCents]) => {
     const meta = byId.get(customerId)
     return {
       customerId,
@@ -342,6 +376,7 @@ export async function fetchTopCustomers(
       amountCents,
     }
   })
+  return { customers, currency }
 }
 
 export interface ChurnRateResult {

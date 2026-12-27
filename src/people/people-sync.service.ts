@@ -8,6 +8,7 @@ import { JobsService } from '../jobs/jobs.service'
 import { QUEUES, type PeopleSyncJob } from '../jobs/queues'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { ConnectionHealthService } from '../connections/connection-health.service'
+import { describeConnectionError, type ConnectionErrorKind } from '../connections/connection-health'
 import { ConnectionScopeService } from '../connections/connection-scope'
 import { PeopleRepository } from './people.repository'
 import { PeopleSyncStatus } from './sync-status'
@@ -18,7 +19,10 @@ type ConnectionPeopleSyncResult = {
   connectionId: string
   source: string
   processed: number
+  /** Safe, user-readable reason (never the provider's raw response). */
   error?: string
+  /** What the failure means for the user: reconnect, finish setup, or retry later. */
+  errorKind?: ConnectionErrorKind
 }
 
 type ProjectPeopleSyncResult = {
@@ -308,16 +312,18 @@ export class PeopleSyncService {
       await this.health.markOk(connection.id)
       return { connectionId: connection.id, source, processed }
     } catch (err) {
-      await this.health.markFailure(connection.id, err)
-      const error = err instanceof Error ? err.message : String(err)
+      const errorKind = await this.health.markFailure(connection.id, err)
+      // Full message for the logs only: it can carry part of the provider's
+      // response body. The browser gets the sanitised sentence.
       this.logger.warn(
-        `syncProject: connection ${connection.id} (${connection.type}) failed — ${error}`,
+        `syncProject: connection ${connection.id} (${connection.type}) failed — ${errorMessage(err)}`,
       )
       return {
         connectionId: connection.id,
         source: connection.type,
         processed: 0,
-        error,
+        error: describeConnectionError(err, errorKind),
+        errorKind,
       }
     }
   }

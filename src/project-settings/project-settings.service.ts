@@ -1,5 +1,12 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger } from '@nestjs/common'
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { OwnershipService } from '../common/ownership.service'
+import { isMissingColumnError } from '../common/schema-compat'
 import { isInProjectScope } from '../connections/connection-scope'
 import { ProjectsRepository } from '../projects/projects.repository'
 import { ProjectSettingsRepository } from './project-settings.repository'
@@ -7,12 +14,15 @@ import { ProjectSettingsRepository } from './project-settings.repository'
 export interface UpdateProjectSettingsDto {
   conversionConnectionId?: string | null
   conversionEvent?: string | null
+  keyTiles?: string[] | null
 }
 
 export interface ProjectSettings {
   projectId: string
   conversionConnectionId: string | null
   conversionEvent: string | null
+  /** Tiles in the project's top row, in order; null = not picked yet. */
+  keyTiles: string[] | null
 }
 
 @Injectable()
@@ -36,6 +46,7 @@ export class ProjectSettingsService {
         projectId,
         conversionConnectionId: null,
         conversionEvent: null,
+        keyTiles: null,
       }
     }
 
@@ -68,9 +79,17 @@ export class ProjectSettingsService {
       patch.conversion_connection_id = dto.conversionConnectionId
     }
     if (dto.conversionEvent !== undefined) patch.conversion_event = dto.conversionEvent
+    if (dto.keyTiles !== undefined) patch.key_tiles = dto.keyTiles
 
     const { data, error } = await this.projectSettingsRepository.upsert(patch)
-    if (error) throw new Error(error.message)
+    if (error) {
+      if (dto.keyTiles !== undefined && isMissingColumnError(error)) {
+        throw new ServiceUnavailableException(
+          'Tiles can’t be saved yet: the database is missing project_settings.key_tiles (scripts/2026-12-project-key-tiles.sql)',
+        )
+      }
+      throw new Error(error.message)
+    }
     this.logger.log(`  ✓ project_settings upserted for ${projectId}`)
     return this.toCamel(data)
   }
@@ -88,6 +107,8 @@ export class ProjectSettingsService {
       projectId: row.project_id as string,
       conversionConnectionId: (row.conversion_connection_id as string | null) ?? null,
       conversionEvent: (row.conversion_event as string | null) ?? null,
+      // Absent until scripts/2026-12-project-key-tiles.sql has been run.
+      keyTiles: (row.key_tiles as string[] | null | undefined) ?? null,
     }
   }
 }

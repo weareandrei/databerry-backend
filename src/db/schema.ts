@@ -20,6 +20,16 @@ export const people = pgTable('people', {
   updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).notNull(),
 })
 
+export const peopleIdentifiers = pgTable('people_identifiers', {
+  id: uuid('id').primaryKey(),
+  personId: uuid('person_id').notNull(),
+  projectId: uuid('project_id').notNull(),
+  userId: uuid('user_id').notNull(),
+  connectionId: uuid('connection_id'),
+  source: text('source').notNull(),
+  externalId: text('external_id').notNull(),
+})
+
 export const eventDefinitions = pgTable('event_definitions', {
   id: uuid('id').primaryKey(),
   projectId: uuid('project_id').notNull(),

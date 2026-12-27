@@ -30,6 +30,9 @@ export class PosthogLifecycleService {
 
     const webhookUrl = `${webhookBaseUrl}/webhooks/posthog/${connectionId}/${viewId}`
 
+    // Only what the webhook uses (the event name; uuid/timestamp for
+    // debugging). It used to send `distinct_id` and every event property —
+    // end-users' emails, IPs and URLs — to us on every event, for nothing.
     const hogCode = `
 let res := fetch(inputs.url, {
   'method': 'POST',
@@ -40,8 +43,6 @@ let res := fetch(inputs.url, {
     'event': event.event,
     'uuid': event.uuid,
     'timestamp': event.timestamp,
-    'distinct_id': event.distinct_id,
-    'properties': event.properties,
   })
 });
 if (res.status >= 400) {

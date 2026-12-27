@@ -1,6 +1,7 @@
 import {
+  HttpException,
+  HttpStatus,
   Injectable,
-  InternalServerErrorException,
   Logger,
   NotFoundException,
 } from '@nestjs/common'
@@ -16,7 +17,7 @@ import {
   tzWrappedTimestamp,
 } from './live/hogql-utils'
 import { getPosthogCredentials, PosthogCredentialsService } from '../connection/credentials'
-import { PosthogApiClient } from '../posthog-api.client'
+import { describePosthogError, PosthogApiClient } from '../posthog-api.client'
 import { ViewsRepository } from '../../views/views.repository'
 import {
   fetchPosthogFunnel,
@@ -87,13 +88,28 @@ export class PosthogViewsService {
     return result
   }
 
-  /** Record a failed query on health, then return the error to throw. */
-  private async failed(connectionId: string, err: unknown): Promise<InternalServerErrorException> {
+  /**
+   * Record a failed query on health, then return the error to throw: a 502
+   * whose body says why (`reason`, see `PosthogErrorReason`) and what to do
+   * (`message`), so a tile can say "the key lost its query permission"
+   * instead of a bare "couldn't load". `statusCode` in the body tells the
+   * frontend this 502 came from us (the backend is up), not from a proxy.
+   */
+  private async failed(connectionId: string, err: unknown): Promise<HttpException> {
     this.logger.error(`PostHog query API error: ${String(err)}`)
     await this.health.markFailure(connectionId, err)
-    // Surfaces as 500 to the frontend; the user-facing message is
-    // generic ("Couldn't load this view.") via `viewErrorMessage`.
-    return new InternalServerErrorException(`PostHog query API error`)
+    const { reason, message } = describePosthogError(err)
+    return new HttpException(
+      {
+        statusCode: HttpStatus.BAD_GATEWAY,
+        error: 'POSTHOG_ERROR',
+        integration: 'posthog',
+        connectionId,
+        reason,
+        message,
+      },
+      HttpStatus.BAD_GATEWAY,
+    )
   }
 
   /**
@@ -292,7 +308,7 @@ export class PosthogViewsService {
     dateFrom?: string,
     dateTo?: string,
     tz: string = 'UTC',
-  ): Promise<{ value: string | null; unavailable?: boolean }> {
+  ): Promise<{ value: string | null; unavailable?: boolean; reason?: 'missing_event' }> {
     const { from, to, isSingleDay, tz: tzLit } = buildViewFetchContext(dateFrom, dateTo, tz)
 
     this.logger.log(
@@ -303,8 +319,9 @@ export class PosthogViewsService {
     const eventName = (config.eventName as string | undefined) ?? ''
 
     if (!eventName) {
-      this.logger.warn('No eventName in view config — returning 0')
-      return { value: '0' }
+      // A view without an event is a setup gap, not "zero events".
+      this.logger.warn('No eventName in view config — unavailable')
+      return { value: null, unavailable: true, reason: 'missing_event' }
     }
 
     // Event name + dates travel as placeholders (`values`), never spliced
@@ -358,7 +375,11 @@ export class PosthogViewsService {
     dateFrom?: string,
     dateTo?: string,
     tz: string = 'UTC',
-  ): Promise<{ points: { label: string; value: number }[]; unavailable?: boolean }> {
+  ): Promise<{
+    points: { label: string; value: number }[]
+    unavailable?: boolean
+    reason?: 'missing_event'
+  }> {
     const { from, to, isSingleDay, tz: tzLit } = buildViewFetchContext(dateFrom, dateTo, tz)
 
     this.logger.log(
@@ -368,8 +389,8 @@ export class PosthogViewsService {
     const { config, client } = await this.loadViewAndCreds(connectionId, viewId, userId)
     const eventName = (config.eventName as string | undefined) ?? ''
     if (!eventName) {
-      this.logger.warn('No eventName in view config — returning empty chart')
-      return { points: [] }
+      this.logger.warn('No eventName in view config — unavailable')
+      return { points: [], unavailable: true, reason: 'missing_event' }
     }
 
     // For a single-day request we bucket by hour; for ranges, by day. The
@@ -491,7 +512,11 @@ export class PosthogViewsService {
       retentionPeriods: (config.retentionPeriods as number | undefined) ?? 7,
     }
 
-    return fetchPosthogRetention(client, retentionConfig, to, this.logger, tzLit)
+    // Tracked like the other views: a failure is recorded and thrown, not
+    // shown as an empty heatmap.
+    return this.tracked(connectionId, () =>
+      fetchPosthogRetention(client, retentionConfig, to, this.logger, tzLit),
+    )
   }
 
   /**

@@ -3,6 +3,7 @@ import { SupabaseService } from '../supabase/supabase.service'
 import { OwnershipService } from '../common/ownership.service'
 import { getPrimaryFrontendUrl } from '../common/frontend-url'
 import { isMissingColumnError, warnOnce } from '../common/schema-compat'
+import { PlanLimitsService } from './plan-limits'
 
 /**
  * What an OAuth flow should do when it comes back, captured at
@@ -93,6 +94,7 @@ export class OAuthContextService {
   constructor(
     private readonly supabaseService: SupabaseService,
     private readonly ownership: OwnershipService,
+    private readonly planLimits: PlanLimitsService,
   ) {}
 
   /**
@@ -100,7 +102,8 @@ export class OAuthContextService {
    * be the user's project; `reconnectConnectionId` must be the user's
    * connection of one of `types`; `returnTo` must pass `sanitizeReturnTo`.
    * Invalid values are 400 / 404 — never silently ignored, so a broken
-   * frontend link is noticed instead of creating the wrong thing.
+   * frontend link is noticed instead of creating the wrong thing. A new
+   * (not reconnect) connection past the plan's allowance is a 403.
    */
   async resolveStart(
     userId: string,
@@ -129,6 +132,9 @@ export class OAuthContextService {
       return { projectId: null, reconnectConnectionId, returnTo }
     }
     if (projectId) await this.ownership.assertProject(projectId, userId)
+    // A new connection must fit the plan — checked before the user is sent
+    // to the provider, so they don't consent only to be refused afterwards.
+    await this.planLimits.assertCanAddConnection(userId, types[0])
     return { projectId, reconnectConnectionId: null, returnTo }
   }
 

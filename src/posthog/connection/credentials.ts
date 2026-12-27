@@ -82,37 +82,42 @@ export class PosthogCredentialsService {
       `  → calling PostHog\n  host      : ${ph.host}\n  projectId : ${ph.projectId}`,
     )
 
-    let json: { results: PosthogEventDefinition[] }
+    let definitions: PosthogEventDefinition[]
     try {
-      json = (await client.getEventDefinitions()) as { results: PosthogEventDefinition[] }
+      const all = await client.getAllEventDefinitions()
+      definitions = all.results as PosthogEventDefinition[]
+      if (all.truncated) {
+        this.logger.warn(`  ⚠ more than ${definitions.length} event definitions — list cut there`)
+      }
     } catch (err) {
       this.logger.error(`  ✗ PostHog API responded\n  body : ${String(err)}`)
       throw err
     }
-    this.logger.log(`  ✓ received ${json.results.length} event definitions`)
+    this.logger.log(`  ✓ received ${definitions.length} event definitions`)
 
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
+    // 30-day volume and last URL per event, counted inside PostHog. This
+    // used to read the 1,000 newest raw events and count them here, which
+    // on a busy project covers a few minutes — every volume read near 0.
     const eventStats: Map<string, { count: number; lastUrl: string | null }> = new Map()
-
     try {
-      const eventsJson = await client.getEvents({ limit: 1000, after: thirtyDaysAgo })
-      for (const ev of eventsJson.results ?? []) {
-        const existing = eventStats.get(ev.event)
-        if (!existing) {
-          eventStats.set(ev.event, {
-            count: 1,
-            lastUrl: (ev.properties['$current_url'] as string | undefined) ?? null,
-          })
-        } else {
-          existing.count++
-        }
+      const stats = await client.queryHogql(
+        'SELECT event, count(), argMax(properties.$current_url, timestamp) FROM events ' +
+          'WHERE timestamp > now() - INTERVAL 30 DAY GROUP BY event ORDER BY count() DESC LIMIT 2000',
+      )
+      for (const row of (stats.results ?? []) as [string, number | string, string | null][]) {
+        const [event, count, lastUrl] = row
+        if (typeof event !== 'string') continue
+        eventStats.set(event, {
+          count: Number(count) || 0,
+          lastUrl: typeof lastUrl === 'string' && lastUrl ? lastUrl : null,
+        })
       }
-      this.logger.log(`  ✓ fetched ${eventsJson.results?.length ?? 0} recent events for stats`)
+      this.logger.log(`  ✓ 30-day volume for ${eventStats.size} events`)
     } catch (e) {
-      this.logger.warn(`  ⚠ events stats fetch failed — computed_volume will be 0\n  ${e}`)
+      this.logger.warn(`  ⚠ event volume query failed — computed_volume will be 0\n  ${e}`)
     }
 
-    return json.results.map(def => ({
+    return definitions.map(def => ({
       ...def,
       computed_volume: eventStats.get(def.name)?.count ?? 0,
       last_url: eventStats.get(def.name)?.lastUrl ?? null,

@@ -3,20 +3,13 @@ import { WebhooksController } from './webhooks.controller'
 import { CustomWebhookService } from './custom-webhook.service'
 import { WebhooksRepository } from './webhooks.repository'
 import { ViewsRepository } from '../views/views.repository'
-import { StripeWebhookModule } from '../stripe/webhook/webhook.module'
 import { PosthogWebhookModule } from '../posthog/webhook/webhook.module'
-import { StripeEventLedger } from '../common/stripe-event-ledger.service'
 import { UserTimezoneService } from '../common/user-timezone.service'
+import { PushModule } from '../push/push.module'
 
 @Module({
-  imports: [StripeWebhookModule, PosthogWebhookModule],
+  imports: [PosthogWebhookModule, PushModule],
   controllers: [WebhooksController],
-  providers: [
-    WebhooksRepository,
-    ViewsRepository,
-    CustomWebhookService,
-    StripeEventLedger,
-    UserTimezoneService,
-  ],
+  providers: [WebhooksRepository, ViewsRepository, CustomWebhookService, UserTimezoneService],
 })
 export class WebhooksModule {}

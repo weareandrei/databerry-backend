@@ -40,6 +40,7 @@ function makeService(opts: {
     ga as never,
     health as never,
     none,
+    none,
   )
   jest
     .spyOn(svc as unknown as { pickTrafficProvider: () => Promise<unknown> }, 'pickTrafficProvider')

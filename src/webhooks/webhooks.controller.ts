@@ -4,20 +4,19 @@ import {
   Post,
   Param,
   Body,
-  RawBody,
   Headers,
   HttpCode,
   HttpStatus,
   BadRequestException,
-  InternalServerErrorException,
 } from '@nestjs/common'
 import { SkipThrottle } from '@nestjs/throttler'
 import { CustomWebhookService } from './custom-webhook.service'
-import { StripeWebhookService } from '../stripe/webhook/handler'
 import { PosthogWebhookService } from '../posthog/webhook/handler'
-import { StripeEventLedger } from '../common/stripe-event-ledger.service'
+import { WebhooksRepository } from './webhooks.repository'
 
-// This controller has NO auth guard — PostHog and Stripe call it directly.
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+// This controller has NO auth guard — PostHog and users' own tools call it directly.
 // No rate limit either: providers burst and retry, and a 429 loses events.
 @SkipThrottle()
 @Controller('webhooks')
@@ -26,9 +25,8 @@ export class WebhooksController {
 
   constructor(
     private readonly customWebhookService: CustomWebhookService,
-    private readonly stripeWebhookService: StripeWebhookService,
     private readonly posthogWebhookService: PosthogWebhookService,
-    private readonly stripeEventLedger: StripeEventLedger,
+    private readonly webhooksRepository: WebhooksRepository,
   ) {}
 
   @Post('posthog/:connectionId/:viewId')
@@ -47,56 +45,51 @@ export class WebhooksController {
     this.logger.debug(`PostHog webhook event=${String(payload?.event ?? '(none)')}`)
 
     // Fire-and-forget — PostHog expects a fast 200 back
-    this.posthogWebhookService
-      .handlePosthogEvent(connectionId, viewId, payload)
-      .catch(err => this.logger.error('handlePosthogEvent failed', err?.message))
+    this.handlePosthogEvent(connectionId, viewId, payload).catch(err =>
+      this.logger.error('handlePosthogEvent failed', err?.message),
+    )
+    // Always 200: the answer mustn't tell a caller which ids exist.
     return { ok: true }
   }
 
   /**
-   * Stripe Connect events (charges on users' own Stripe accounts).
-   *
-   * Synchronous on purpose: verify the signature (400 if bad), skip
-   * already-processed event ids, process, and only then answer 200. A
-   * processing failure answers 500 so Stripe retries the delivery
-   * (it retries with backoff for up to 3 days); the old fire-and-forget
-   * version returned 200 first and silently lost any event whose
-   * processing failed.
+   * The URL has no secret, so at least both ids must agree: the view has to
+   * read from this connection. Otherwise anyone who learns a view id could
+   * force re-counts of it through any URL.
    */
-  @Post('stripe')
-  @HttpCode(HttpStatus.OK)
-  async handleStripeWebhook(@RawBody() rawBody: Buffer, @Headers('stripe-signature') sig: string) {
-    if (!sig) throw new BadRequestException('Missing stripe-signature header')
-
-    const event = this.stripeWebhookService.verifyEvent(rawBody, sig)
-
-    if (await this.stripeEventLedger.isProcessed(event.id)) {
-      this.logger.log(`Stripe webhook  id=${event.id}  already processed — skipping`)
-      return { ok: true, duplicate: true }
+  private async handlePosthogEvent(
+    connectionId: string,
+    viewId: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!UUID.test(connectionId) || !UUID.test(viewId)) return
+    const { data: view, error } = await this.webhooksRepository.findViewConnectionId(viewId)
+    if (error || !view || view.connection_id !== connectionId) {
+      this.logger.warn(`PostHog webhook for view ${viewId} doesn't match connection ${connectionId} — ignored`)
+      return
     }
-
-    try {
-      await this.stripeWebhookService.processEvent(event)
-    } catch (err) {
-      this.logger.error(
-        `handleStripeEvent failed  id=${event.id}  type=${event.type}: ${err instanceof Error ? err.message : String(err)}`,
-      )
-      throw new InternalServerErrorException('Webhook processing failed')
-    }
-
-    await this.stripeEventLedger.markProcessed(event.id, 'connect')
-    return { ok: true }
+    await this.posthogWebhookService.handlePosthogEvent(connectionId, viewId, payload)
   }
 
+  /**
+   * Events from the customer's own product. The key goes in `X-API-Key`
+   * or `Authorization: Bearer <key>`. Limited to WEBHOOK_DAILY_LIMIT calls
+   * per webhook per day (429 past it).
+   */
   @Post('custom/:webhookId')
   @HttpCode(HttpStatus.OK)
   async handleCustomWebhook(
     @Param('webhookId') webhookId: string,
-    @Headers('x-api-key') apiKey: string,
+    @Headers('x-api-key') apiKeyHeader: string | undefined,
+    @Headers('authorization') authorization: string | undefined,
     @Body() body: Record<string, unknown>,
   ) {
-    if (!apiKey) throw new BadRequestException('Missing X-API-Key header')
-    await this.customWebhookService.handleCustomWebhook(webhookId, apiKey, body)
-    return { ok: true }
+    const bearer = authorization?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim()
+    const apiKey = apiKeyHeader?.trim() || bearer
+    if (!apiKey) {
+      throw new BadRequestException('Missing API key: send it in the X-API-Key header.')
+    }
+    const saved = await this.customWebhookService.handleCustomWebhook(webhookId, apiKey, body)
+    return { ok: true, ...saved }
   }
 }

@@ -55,7 +55,21 @@ export interface OverviewBucket {
   total: number
   bySource: { source: string; label: string; color: string; value: number }[]
   secondary: number | null
+  /** First day, `YYYY-MM-DD`. Only with `bucketSize`. */
+  start?: string
+  /** The column today (or this hour) is in: not over yet. Only with `bucketSize`. */
+  partial?: true
+  /** Hasn't started: an empty column, kept so the whole period shows. Only with `bucketSize`. */
+  future?: true
 }
+
+/**
+ * Why a series is missing: `not_connected` — no tool for it (analytics, or
+ * Stripe for revenue); `not_set_up` — no signup event picked; `not_supported`
+ * — the connected tool doesn't have it (PostHog has no bounce rate);
+ * `failed` — the tool is there but couldn't be read (see `providerStatus`).
+ */
+export type UnavailableReason = 'not_connected' | 'not_set_up' | 'not_supported' | 'failed'
 
 export interface OverviewChartResponse {
   buckets: OverviewBucket[]
@@ -63,6 +77,10 @@ export interface OverviewChartResponse {
   totalSecondary: number | null
   primaryUnavailable?: boolean
   secondaryUnavailable?: boolean
+  /** Set with `primaryUnavailable`. */
+  primaryUnavailableReason?: UnavailableReason
+  /** Set with `secondaryUnavailable`. */
+  secondaryUnavailableReason?: UnavailableReason
   trafficProvider: 'google_analytics' | 'posthog' | null
   /** Status of `trafficProvider` for this request — see `OverviewProviderStatus`. */
   providerStatus?: OverviewProviderStatus
@@ -190,4 +208,136 @@ export interface Bucket {
   phHourlyKey: string // "YYYY-MM-DDTHH:00:00" posthog hourly
   phDailyKey: string // "YYYY-MM-DD"
   unix: number
+}
+
+/** What the fetchers that work on days, weeks and months need to know. */
+export type PeriodFetchContext = Pick<
+  ChartFetchContext,
+  'userId' | 'projectId' | 'tz' | 'provider' | 'projectSettings' | 'trafficStatus'
+>
+
+export const OVERVIEW_NUMBER_METRICS = [
+  'visitors',
+  'pageviews',
+  'revenue',
+  'conversion_rate',
+  'avg_session_sec',
+] as const
+export type OverviewNumberMetric = (typeof OVERVIEW_NUMBER_METRICS)[number]
+
+export interface OverviewNumber {
+  value: number
+  /** In `previousFrom`–`previousTo`; null = nothing to compare with. */
+  previous: number | null
+}
+
+export interface OverviewNumbersResponse extends OverviewProviderHealth {
+  /** Only the metrics asked for. null = its tool isn't connected, or failed. */
+  numbers: Partial<Record<OverviewNumberMetric, OverviewNumber | null>>
+  previousFrom: string
+  previousTo: string
+  /** Lower-case ISO code; null when there's no revenue. */
+  revenueCurrency: string | null
+  trafficProvider: 'google_analytics' | 'posthog' | null
+}
+
+export interface WorkspaceTotals {
+  totalVisitors: number
+  totalRevenue: number
+  revenueCurrency: string | null
+}
+
+/** A traffic connection whose visitors aren't in the workspace totals. */
+export interface WorkspaceTrafficIssue {
+  connectionId: string
+  type: TrafficProvider['type']
+  /** `timeout`: it didn't answer in time. The rest as in `OverviewProviderStatus`. */
+  status: ConnectionErrorKind | 'timeout'
+}
+
+export interface WorkspaceTotalsWithPrevious extends Omit<WorkspaceTotals, 'totalVisitors'> {
+  /**
+   * Visitors of every traffic connection that answered (see `trafficIssues`
+   * for those that didn't); null = none connected, or none answered.
+   */
+  totalVisitors: number | null
+  /** null = nothing to compare with. */
+  previousVisitors: number | null
+  previousRevenue: number | null
+  /** The days the previous numbers are of — see `comparisonPeriod`. */
+  previousFrom: string
+  previousTo: string
+  hasRevenueSource: boolean
+  /** Any project has an analytics tool; null = the projects couldn't be read. */
+  hasTrafficSource: boolean | null
+  /** Analytics tools that failed or were too slow: their visitors are left out of both stretches. */
+  trafficIssues: WorkspaceTrafficIssue[]
+  /** Monthly recurring revenue now, across every Stripe account; null = no Stripe or it couldn't be read. */
+  mrr: number | null
+  /** What it was when these days began. */
+  previousMrr: number | null
+  /** Paying subscribers now, and when these days began. */
+  subscribers: number | null
+  previousSubscribers: number | null
+  /** Different people who paid in these days, and in as many days before; null = no Stripe or unreadable. */
+  customers: number | null
+  previousCustomers: number | null
+}
+
+export type JourneyStep = 'traffic' | 'signup_event' | 'stripe'
+
+export interface OverviewJourneyResponse extends OverviewProviderHealth {
+  visitors: number | null
+  /** Times the signup event fired; can be more than `visitors` (see `fetchJourney`). */
+  signups: number | null
+  /** People who paid for the first time in these days. */
+  customers: number | null
+  signupEvent: string | null
+  /** Not set up: nothing connected, or no signup event picked. */
+  missing: JourneyStep[]
+  /** Set up, but couldn't be read this time. */
+  failed: JourneyStep[]
+}
+
+export interface OverviewTopCustomer {
+  id: string
+  /** Their name, else their email, else "Unnamed customer". */
+  name: string
+  email: string | null
+  /** Paid in these days, in major units. */
+  paid: number
+}
+
+export interface OverviewSubscriptionsResponse {
+  connected: boolean
+  /** Right now, per month, in major units. */
+  mrr: number | null
+  /** When these days began, at today's prices. */
+  previousMrr: number | null
+  subscribers: number | null
+  /** Subscriptions cancelled in these days. */
+  cancelled: number | null
+  currency: string | null
+  topCustomers: OverviewTopCustomer[]
+}
+
+export interface OverviewBestDaysResponse {
+  days: { date: string; revenue: number }[]
+  currency: string | null
+}
+
+export interface OverviewInsight {
+  id: string
+  projectId: string
+  /** `source` also covers a project's visitors as a whole. */
+  kind: 'revenue' | 'source' | 'campaign' | 'error'
+  direction: 'up' | 'down' | null
+  title: string
+  detail: string
+  /** Asked to the agent on click. */
+  question: string
+}
+
+export interface OverviewInsightsResponse {
+  insights: OverviewInsight[]
 }

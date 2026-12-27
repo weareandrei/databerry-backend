@@ -71,3 +71,24 @@ export function splitByCurrency<T extends CurrencyAmount>(
     excluded: Array.from(other.entries()).map(([currency, v]) => ({ currency, ...v })),
   }
 }
+
+/**
+ * Stripe's zero-decimal currencies: amounts are whole units (¥500 is 500).
+ * From https://docs.stripe.com/currencies#zero-decimal. Not taken from
+ * `Intl`, which disagrees with Stripe for some (ISK is 0 decimals in ISO
+ * but Stripe still sends ISK ×100).
+ */
+const ZERO_DECIMAL = new Set([
+  'bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga',
+  'pyg', 'rwf', 'ugx', 'vnd', 'vuv', 'xaf', 'xof', 'xpf',
+])
+/** Stripe's three-decimal currencies (amounts ×1000). */
+const THREE_DECIMAL = new Set(['bhd', 'jod', 'kwd', 'omr', 'tnd'])
+
+/** How many of Stripe's smallest units make one unit (USD 100, JPY 1, KWD 1000). */
+export function minorUnits(currency: string | null): number {
+  const c = (currency ?? '').toLowerCase()
+  if (ZERO_DECIMAL.has(c)) return 1
+  if (THREE_DECIMAL.has(c)) return 1000
+  return 100
+}

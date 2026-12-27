@@ -1,7 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { ConnectionScopeService } from '../../connections/connection-scope'
 import { ProjectsRepository } from '../../projects/projects.repository'
-import { IntegrationReauthRequiredException } from '../../common/integration-errors'
+import {
+  IntegrationReauthRequiredException,
+  IntegrationUpstreamException,
+} from '../../common/integration-errors'
 import { GoogleAnalyticsOAuthService } from '../connection/oauth'
 import {
   listSites,
@@ -118,6 +121,14 @@ export class SearchConsoleService {
         hidden: searches.complete ? hiddenPart(totals, searches.rows) : null,
       }
     } catch (err) {
+      if (err instanceof SearchConsoleError && err.kind === 'unauthorized') {
+        return { ...base, status: 'needs_reauth', connectionId }
+      }
+      if (err instanceof SearchConsoleError && err.kind === 'no_access') {
+        // The cached site list is out of date — the user lost the property.
+        this.sitesCache.delete(connectionId)
+        return { ...base, status: 'no_site', connectionId }
+      }
       if (err instanceof SearchConsoleError && err.kind !== 'other') {
         if (err.kind === 'api_disabled') {
           this.logger.error(`Search Console API is disabled for the OAuth client's project: ${err.message}`)
@@ -129,6 +140,16 @@ export class SearchConsoleService {
         }
       }
       this.logger.warn(`Search Console query failed for ${connectionId}: ${String(err)}`)
+      // Quota / outage: a 502 the panel can call "try again later", not a bare 500.
+      if (err instanceof SearchConsoleError) {
+        throw new IntegrationUpstreamException(
+          'google_analytics',
+          connectionId,
+          err.status === 429
+            ? 'Search Console quota is used up for now. Try again later.'
+            : `Search Console returned an error (${err.status}). Try again later.`,
+        )
+      }
       throw err
     }
   }

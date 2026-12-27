@@ -10,6 +10,10 @@ import { PosthogSync } from './sync-connectors/posthog.sync'
 import { PeopleSyncService } from './people-sync.service'
 import { PeopleRepository } from './people.repository'
 import { PeopleTimelineService } from './timeline/people-timeline.service'
+import { PosthogActivityService } from './live/posthog-activity.service'
+import { PeopleActivityRepository } from './activity/people-activity.repository'
+import { PeopleActivityService } from './activity/people-activity.service'
+import { CronLockService } from '../common/cron-lock.service'
 
 /**
  * Cross-platform people graph.
@@ -30,6 +34,10 @@ import { PeopleTimelineService } from './timeline/people-timeline.service'
     PosthogSync,
     PeopleSyncService,
     PeopleTimelineService,
+    PosthogActivityService,
+    PeopleActivityRepository,
+    PeopleActivityService,
+    CronLockService,
   ],
   exports: [
     PeopleService,

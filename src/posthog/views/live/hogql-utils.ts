@@ -24,6 +24,14 @@ import { safeTzLiteral } from '../../../common/tz'
 export const HOGQL_MAX_GROUP_ROWS = 10000
 
 /**
+ * The most rows PostHog returns for one HogQL query (its own ceiling; a
+ * bigger LIMIT is cut to this). For the one query whose size grows with
+ * traffic — sources × buckets — where 10,000 is reached by a busy project
+ * over a long range (365 days × 30 referrers).
+ */
+export const HOGQL_MAX_ROWS = 50000
+
+/**
  * Validate a date literal. Dates must be strict `YYYY-MM-DD` — anything
  * else throws (callers validate at the controller via
  * `buildViewFetchContext`, so this only fires on a programming error).

@@ -1,4 +1,7 @@
 import type { Logger } from '@nestjs/common'
+import type { Period } from '../../common/periods'
+import { localMidnightUtc } from '../../common/tz'
+import { minorUnits } from '../../stripe/views/currency'
 import type { BucketGranularity } from '../../google-analytics/google-analytics-data.client'
 import {
   fetchStripeRevenueByBucketFromStorage,
@@ -20,7 +23,7 @@ import type { OverviewDeps } from '../provider-call'
  * Stripe doesn't have the per-domain mixing problem
  * that the traffic providers do — Stripe charges are inherently
  * account-scoped (one Stripe account = one set of charges), and the
- * per-account dedup below (`accountsCoveredUnfiltered`) keeps two
+ * per-account dedup (`selectStripeAccounts`) keeps two
  * Common-scoped connections pointing at the same Stripe account from
  * double-counting. More importantly, the per-tile Stripe views
  * (`stripe_gross`, `stripe_gross_today`, MRR, Top Customers) fetch
@@ -37,11 +40,9 @@ import type { OverviewDeps } from '../provider-call'
  * NOT the live Stripe API. Each eligible connection's per-connection
  * product filter is honoured — two connections for the same Stripe account
  * filtered to different product subsets contribute different amounts to
- * the same project (sum of both is the project's total). Two connections
- * pointing at the same account with NO product filter produce duplicate
- * rows for every charge — to avoid this, we dedup by `stripe_account_id`
- * within the unfiltered set: only the first unfiltered connection per
- * account contributes its rows. Filtered connections always contribute.
+ * the same project (the project's total is their union). Connections to
+ * the same account are merged per account by `selectStripeAccounts`, so a
+ * charge is never counted twice.
  */
 export async function fetchStripeRevenueForProject(
   deps: OverviewDeps,
@@ -113,29 +114,52 @@ export async function fetchStripeRevenueForWorkspace(
   dateTo: string,
   tz: string,
 ): Promise<{ total: number; currency: string | null }> {
-  const { data: conns } = await deps.connectionsRepository.findStripeConnectionsForUser(userId)
-  if (!conns || conns.length === 0) return { total: 0, currency: null }
+  const { totals, currency } = await fetchStripeRevenueByPeriodForWorkspace(
+    deps,
+    userId,
+    [{ from: dateFrom, to: dateTo }],
+    tz,
+  )
+  return { total: totals[0], currency }
+}
 
-  // Daily buckets are enough — we only need the period sum, not the
+/**
+ * `fetchStripeRevenueForWorkspace` for several periods that follow on from
+ * each other. Read in one go, so they cover the same accounts and currency
+ * and can be compared. `connected` = the user has Stripe at all.
+ */
+export async function fetchStripeRevenueByPeriodForWorkspace(
+  deps: OverviewDeps,
+  userId: string,
+  periods: Period[],
+  tz: string,
+): Promise<{ totals: number[]; currency: string | null; connected: boolean }> {
+  const { data: conns } = await deps.connectionsRepository.findStripeConnectionsForUser(userId)
+  if (!conns || conns.length === 0) {
+    return { totals: periods.map(() => 0), currency: null, connected: false }
+  }
+
+  // Daily buckets are enough — we only need the period sums, not the
   // chart series. Using 'daily' keeps the storage query cheap.
-  const gran: BucketGranularity = 'daily'
   const { currency, accepted } = await collectStripeRevenue(
     deps,
     conns,
-    dateFrom,
-    dateTo,
-    gran,
+    periods[0].from,
+    periods[periods.length - 1].to,
+    'daily',
     tz,
     ' (workspace)',
   )
-  let sumCents = 0
-  for (const buckets of accepted) {
-    for (const r of buckets) sumCents += r.value
+  const starts = periods.map(p => Math.floor(localMidnightUtc(p.from, tz).getTime() / 1000))
+  const cents = periods.map(() => 0)
+  for (const r of accepted.flat()) {
+    const index = starts.findLastIndex(start => r.bucketUnix >= start)
+    cents[Math.max(index, 0)] += r.value
   }
 
-  // Minor → major units. /100 is right for two-decimal currencies; zero-
-  // decimal ones (JPY, KRW…) would need /1 — not handled yet.
-  return { total: sumCents / 100, currency }
+  // Minor → major units of the total's currency (¥500 is 500, not 5).
+  const divisor = minorUnits(currency)
+  return { totals: cents.map(c => c / divisor), currency, connected: true }
 }
 
 /**
@@ -204,9 +228,12 @@ function warnStripeFailed(logger: Logger, connectionId: unknown, suffix: string,
 
 /**
  * Which stored Stripe accounts to read for these connections, and with which
- * product filter. Unfiltered connections to the same account count once;
- * filtered ones always contribute. `failed` = connections that couldn't be
- * resolved (logged and left out).
+ * product filter — each account once, so nothing is counted twice:
+ *   - any unfiltered connection to an account → the whole account;
+ *   - only filtered ones → the union of their products.
+ * (Adding a filtered connection on top of an unfiltered one — e.g. a Common
+ * "all products" key plus a project key for product A — counted A twice.)
+ * `failed` = connections that couldn't be resolved (logged and left out).
  */
 export async function selectStripeAccounts(
   deps: Pick<OverviewDeps, 'connectionsRepository' | 'logger'>,
@@ -236,17 +263,19 @@ export async function selectStripeAccounts(
     }),
   )
 
-  const accountsCoveredUnfiltered = new Set<string>()
-  const selected: SelectedStripeAccount[] = []
+  // In connection order: the first connection of an account keeps its id
+  // (used for logs and the overview's connection link).
+  const byAccount = new Map<string, SelectedStripeAccount>()
   for (const r of resolved) {
     if (!r) continue
-    if (r.productFilter.length === 0) {
-      // Unfiltered = "all products". Avoid double-counting if two
-      // unfiltered connections cover the same account.
-      if (accountsCoveredUnfiltered.has(r.accountId)) continue
-      accountsCoveredUnfiltered.add(r.accountId)
+    const seen = byAccount.get(r.accountId)
+    if (!seen) {
+      byAccount.set(r.accountId, { ...r, productFilter: [...new Set(r.productFilter)] })
+    } else if (seen.productFilter.length > 0) {
+      // Empty = "all products", which already covers any other filter.
+      seen.productFilter =
+        r.productFilter.length === 0 ? [] : [...new Set([...seen.productFilter, ...r.productFilter])]
     }
-    selected.push(r)
   }
-  return { selected, failed }
+  return { selected: [...byAccount.values()], failed }
 }

@@ -25,6 +25,7 @@ import type { CalendlyViewsService } from '../calendly/views/views.service'
 import type { PosthogViewsService } from '../posthog/views/views.service'
 import type { GoogleAnalyticsViewsService } from '../google-analytics/views/views.service'
 import type { McpService } from '../mcp/mcp.service'
+import type { DecisionsService } from '../decisions/decisions.service'
 import type { ChatTool, ToolCtx } from './tool-types'
 
 // Re-exported so call sites don't have to import from two places.
@@ -43,6 +44,7 @@ export interface ToolDeps {
   // declared in this file; lives on `ToolDeps` so the chat layer
   // has a single dependency surface.
   mcp: McpService
+  decisions: DecisionsService
 }
 
 // ── Stripe metric enums ────────────────────────────────────────────────────
@@ -118,6 +120,47 @@ export function buildBuiltinTools(deps: ToolDeps): Record<string, ChatTool> {
         type: c.type,
         projectId: c.projectId ?? null,
       }))
+    },
+  }
+
+  const listDecisions: ChatTool = {
+    definition: {
+      name: 'list_decisions',
+      description:
+        'List the decisions the user marked on their graphs (e.g. "Switched from Google Ads to Facebook Ads"), with the date each took effect, their note, and — when it was run — the before/after comparison (totals before vs after, % change, biggest traffic-source moves). Use it for "why did X change", "did my change work", or any question about the effect of something they did.',
+      input_schema: {
+        type: 'object' as const,
+        properties: {
+          projectId: { type: 'string', description: 'Optional: only this project.' },
+        },
+        required: [],
+      },
+    },
+    handler: async (input, { userId }) => {
+      const projectId = typeof input.projectId === 'string' && input.projectId ? input.projectId : null
+      // One project: all of its decisions (checked to be the user's), not
+      // whichever of the latest 50 across projects happen to be its.
+      const rows = projectId
+        ? await deps.decisions.list(userId, projectId)
+        : await deps.decisions.listForUser(userId, 50)
+      return rows
+        .map(d => ({
+          projectId: d.projectId,
+          happenedOn: d.happenedOn,
+          title: d.title,
+          note: d.note,
+          comparison:
+            d.analysis?.status === 'ready'
+              ? {
+                  daysEachSide: d.analysis.days,
+                  before: d.analysis.before && { from: d.analysis.before.from, to: d.analysis.before.to },
+                  after: d.analysis.after && { from: d.analysis.after.from, to: d.analysis.after.to },
+                  changes: d.analysis.changes,
+                  sourceShifts: d.analysis.sourceShifts,
+                  computedAt: d.analysis.generatedAt,
+                }
+              : null,
+        }))
     },
   }
 
@@ -399,5 +442,6 @@ export function buildBuiltinTools(deps: ToolDeps): Record<string, ChatTool> {
     list_posthog_events: listPosthogEvents,
     get_posthog_event_count: getPosthogEventCount,
     get_ga_metric: getGaMetric,
+    list_decisions: listDecisions,
   }
 }

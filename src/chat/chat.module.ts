@@ -8,6 +8,7 @@ import { CalendlyViewsModule } from '../calendly/views/views.module'
 import { PosthogViewsModule } from '../posthog/views/views.module'
 import { GoogleAnalyticsViewsModule } from '../google-analytics/views/views.module'
 import { McpModule } from '../mcp/mcp.module'
+import { DecisionsModule } from '../decisions/decisions.module'
 
 /**
  * Owns the Anthropic-backed chat endpoint (`POST /chat`).
@@ -28,6 +29,7 @@ import { McpModule } from '../mcp/mcp.module'
     PosthogViewsModule,
     GoogleAnalyticsViewsModule,
     McpModule,
+    DecisionsModule,
   ],
   controllers: [ChatController],
   providers: [ChatService],

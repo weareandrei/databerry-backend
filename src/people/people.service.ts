@@ -1,4 +1,16 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { PosthogActivityService } from './live/posthog-activity.service'
+import { PeopleActivityService } from './activity/people-activity.service'
+import { summarizeActivity } from './activity/summarize-activity'
+
+/** Raw PostHog events read live for one person; summarised into far fewer rows. */
+const LIVE_PERSON_EVENTS = 2000
+
+/** `?limit=` as given (a typo reads as the default), 1–500. */
+function clampLimit(limit: number | undefined): number {
+  const n = limit !== undefined && Number.isFinite(limit) ? Math.floor(limit) : 100
+  return Math.min(Math.max(n, 1), 500)
+}
 import { PeopleRepository } from './people.repository'
 
 /**
@@ -17,7 +29,11 @@ import { PeopleRepository } from './people.repository'
 export class PeopleService {
   private readonly logger = new Logger(PeopleService.name)
 
-  constructor(private readonly peopleRepository: PeopleRepository) {}
+  constructor(
+    private readonly peopleRepository: PeopleRepository,
+    private readonly posthogActivity: PosthogActivityService,
+    private readonly activity: PeopleActivityService,
+  ) {}
 
   /**
    * List people in a project. Newest-first. `limit` caps the page
@@ -30,7 +46,7 @@ export class PeopleService {
     projectId: string,
     opts: { limit?: number; search?: string } = {},
   ) {
-    const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500)
+    const limit = clampLimit(opts.limit)
     const search =
       opts.search && opts.search.trim() ? `%${opts.search.trim()}%` : undefined
 
@@ -66,16 +82,20 @@ export class PeopleService {
   }
 
   /**
-   * A person's event timeline, newest-first. Joins the event
-   * definition so each row carries its human label + source without
-   * a second round-trip. `limit` defaults to 100.
+   * A person's event timeline, newest-first: stored Stripe events, plus
+   * their PostHog activity as visits (`$visit`, pages packed in
+   * `properties.steps`) and custom events. Active, identified people's
+   * PostHog activity comes from Databerry's own copy (`activity/`); anyone
+   * else's is read live and summarised the same way. Each side up to
+   * `limit` (default 100). The oldest PostHog row carries
+   * `properties.moreBefore` when older activity wasn't read.
    */
   async getPersonEvents(
     userId: string,
     personId: string,
     opts: { limit?: number } = {},
   ) {
-    const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500)
+    const limit = clampLimit(opts.limit)
 
     // Verify ownership first — a person from another user must 404
     // before we hand back any events.
@@ -85,15 +105,66 @@ export class PeopleService {
     )
     if (pErr) throw new Error(pErr.message)
     if (!person) throw new NotFoundException('Person not found')
+    const projectId = (person as { project_id: string }).project_id
 
-    const { data, error } = await this.peopleRepository.findEventsByPersonId(
-      userId,
-      personId,
-      limit,
-    )
-
+    const [{ data, error }, stored] = await Promise.all([
+      this.peopleRepository.findEventsByPersonId(userId, personId, limit),
+      this.activity.readForPerson(userId, personId, limit),
+    ])
     if (error) throw new Error(error.message)
-    return (data ?? []).map(this.toEventCamel)
+    if (stored.rows.length >= limit) {
+      const oldest = stored.rows[stored.rows.length - 1]
+      oldest.properties = { ...oldest.properties, moreBefore: true }
+    }
+
+    const live = await this.posthogActivity.eventsForPerson(
+      userId,
+      projectId,
+      personId,
+      LIVE_PERSON_EVENTS,
+      new Set(stored.connectionIds),
+    )
+    const liveByConnection = new Map<string, typeof live>()
+    for (const e of live) {
+      const list = liveByConnection.get(e.connectionId)
+      if (list) list.push(e)
+      else liveByConnection.set(e.connectionId, [e])
+    }
+    const liveRows = [...liveByConnection].flatMap(([connectionId, events]) => {
+      const rows = summarizeActivity(events)
+        .slice(0, limit)
+        .map(r => ({
+          id: `${connectionId}:${r.activityKey}`,
+          connectionId,
+          occurredAt: r.occurredAt,
+          eventKey: r.eventKey,
+          label: r.label,
+          properties: r.endedAt ? { ...r.properties, endedAt: r.endedAt } : r.properties,
+        }))
+      // PostHog had more than was read: older activity is missing.
+      if (events.length >= LIVE_PERSON_EVENTS && rows.length > 0) {
+        const oldest = rows[rows.length - 1]
+        oldest.properties = { ...oldest.properties, moreBefore: true }
+      }
+      return rows
+    })
+
+    return [
+      ...(data ?? []).map(this.toEventCamel),
+      ...[...stored.rows, ...liveRows].map(r => ({
+        id: r.id,
+        occurredAt: r.occurredAt,
+        properties: r.properties,
+        sourceEventId: r.id,
+        connectionId: r.connectionId,
+        eventKey: r.eventKey,
+        eventLabel: r.label,
+        source: 'posthog',
+      })),
+    ]
+      // Not cut to `limit` as a whole: a busy visitor's visits must not
+      // push their (few) payments off the list. Each side is limited.
+      .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt))
   }
 
   // ── snake → camel mappers ─────────────────────────────────────

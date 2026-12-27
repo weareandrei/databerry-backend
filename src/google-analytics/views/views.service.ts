@@ -9,7 +9,8 @@ import {
 } from '../google-analytics-data.client'
 import { hourlyBucketCount, todayInTz } from '../../common/tz'
 
-import type { ChartMode } from '../../common/types'
+import { buildPeriodBuckets, type Period } from '../../common/periods'
+import type { ChartMode, DayBucketSize } from '../../common/types'
 
 const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 
@@ -98,6 +99,9 @@ export class GoogleAnalyticsViewsService {
    *   - 'daily' or single-day request → hourly buckets (24 points)
    *   - 'weekly' / 'monthly' → daily buckets, day-of-week labels
    *
+   * `bucketSize` replaces `mode` with the day / week / month grid of
+   * `common/periods.ts`.
+   *
    * No `tz` parameter — same caveat as `fetchLiveValue`: GA's runReport
    * is property-tz only. project-overview already logs a warning when
    * the user's tz differs from the property tz; we don't duplicate it
@@ -111,21 +115,29 @@ export class GoogleAnalyticsViewsService {
     dateTo?: string,
     mode?: ChartMode,
     tz: string = 'UTC',
+    bucketSize?: DayBucketSize,
   ): Promise<{ points: { label: string; value: number }[]; unavailable?: boolean }> {
     if (!CHART_VIEW_TYPES.has(viewType)) {
       throw new NotFoundException(`No chart data for GA view type: ${viewType}`)
     }
 
-    const { from, to } = buildViewFetchContext(dateFrom, dateTo, tz)
+    const { from, to, tz: safeTz } = buildViewFetchContext(dateFrom, dateTo, tz)
 
     this.logger.log(
-      `fetchChartData (ga)  connectionId=${connectionId}  viewType=${viewType}  ${from}→${to}  mode=${mode ?? '?'}  tz=${tz}`,
+      `fetchChartData (ga)  connectionId=${connectionId}  viewType=${viewType}  ${from}→${to}  mode=${bucketSize ?? mode ?? '?'}  tz=${tz}`,
     )
 
     await this.oauthService.verifyOwnership(connectionId, userId)
     const token = await this.oauthService.ensureFreshToken(connectionId)
     const propertyId = await this.oauthService.getPropertyId(connectionId)
     const gaClient = new GoogleAnalyticsDataClient(token, connectionId)
+
+    if (bucketSize) {
+      const buckets = buildPeriodBuckets(bucketSize, { from, to }, safeTz)
+      const values = await fetchMetricByPeriod(gaClient, propertyId, viewType, buckets)
+      await this.oauthService.markHealthy(connectionId)
+      return { points: buckets.map(({ label }, i) => ({ label, value: values[i] })) }
+    }
 
     const granularity: BucketGranularity =
       mode === 'daily' || (!mode && from === to) ? 'hourly' : 'daily'
@@ -149,6 +161,36 @@ export class GoogleAnalyticsViewsService {
     await this.oauthService.markHealthy(connectionId)
     return { points }
   }
+}
+
+/**
+ * One value per period. Sessions and pageviews are added up from days; users
+ * are distinct people, so anything longer than a day is asked for as a whole.
+ */
+async function fetchMetricByPeriod(
+  client: GoogleAnalyticsDataClient,
+  propertyId: string,
+  viewType: string,
+  periods: Period[],
+): Promise<number[]> {
+  if (periods.length === 0) return []
+  if (viewType === 'ga_users_today' && periods.some(p => p.from !== p.to)) {
+    return client.fetchVisitorsByPeriod(propertyId, periods)
+  }
+  const rows = await client.fetchMetricByBucket(
+    propertyId,
+    metricForViewType(viewType),
+    periods[0].from,
+    periods[periods.length - 1].to,
+    'daily',
+  )
+  return periods.map(({ from, to }) => {
+    const first = from.replaceAll('-', '')
+    const last = to.replaceAll('-', '')
+    return rows
+      .filter(r => r.bucketKey >= first && r.bucketKey <= last)
+      .reduce((sum, r) => sum + r.value, 0)
+  })
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { FoldersService } from './folders.service'
@@ -27,7 +28,7 @@ export class FoldersController {
   }
 
   @Get(':id')
-  getOne(@Param('id') id: string, @Req() req: AuthenticatedRequest) {
+  getOne(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthenticatedRequest) {
     return this.foldersService.getFolderById(id, req.authUser.id)
   }
 
@@ -38,7 +39,7 @@ export class FoldersController {
 
   @Patch(':id')
   update(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @ValidBody(UpdateFolderBody) dto: UpdateFolderBody,
     @Req() req: AuthenticatedRequest,
   ) {
@@ -47,7 +48,7 @@ export class FoldersController {
 
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
-  remove(@Param('id') id: string, @Req() req: AuthenticatedRequest) {
+  remove(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthenticatedRequest) {
     return this.foldersService.deleteFolder(id, req.authUser.id)
   }
 }

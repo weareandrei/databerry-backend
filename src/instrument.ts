@@ -20,11 +20,16 @@ if (process.env.SENTRY_DSN) {
       // Never ship credentials, even if a library put them on the event.
       const headers = event.request?.headers
       if (headers) {
-        for (const h of ['authorization', 'cookie', 'stripe-signature', 'x-api-key']) {
+        for (const h of ['authorization', 'cookie', 'stripe-signature', 'x-api-key', 'x-vercel-token']) {
           if (h in headers) headers[h] = '[redacted]'
         }
       }
       if (event.request?.data) event.request.data = '[redacted]'
+      // Query strings carry OAuth codes / state and the legacy `?token=`.
+      if (event.request) {
+        delete event.request.query_string
+        if (event.request.url) event.request.url = event.request.url.split('?')[0]
+      }
       return event
     },
   })

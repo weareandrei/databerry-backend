@@ -5,6 +5,7 @@ import { CronLockService } from '../../common/cron-lock.service'
 import { JobsService } from '../../jobs/jobs.service'
 import { QUEUES, type StripeAccountJob } from '../../jobs/queues'
 import { ConnectionHealthService } from '../../connections/connection-health.service'
+import { describeConnectionError } from '../../connections/connection-health'
 import { StripeRepository } from '../stripe.repository'
 import { StripeApiClient } from '../stripe-api.client'
 import { ensureSyncedThrough, type StripeSyncRepos } from './ensure-synced.helper'
@@ -55,6 +56,51 @@ function deriveLivemodeFromKey(key: string): boolean {
   throw new Error(
     `Cannot derive livemode from Stripe key — expected '*_test_*' or '*_live_*' in prefix`,
   )
+}
+
+/** One backfill step covers this much charge history. */
+const BACKFILL_SLICE_SECONDS = 7 * 86_400
+
+export interface BackfillWindow {
+  since: number
+  until: number
+  /** After it succeeds, `backfilled_through` can move back to `since`. */
+  movesThrough: boolean
+}
+
+function toUnix(iso: string | null | undefined): number | null {
+  const ms = iso ? Date.parse(iso) : NaN
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null
+}
+
+/**
+ * The charge windows a backfill of [since, now) still has to sync, newest
+ * first. A fresh account gets `now` back to `since` in week-long slices.
+ * One that got part of the way (`through` = oldest point already stored,
+ * `lastSynced` = where the stored data ends) gets the short gap since
+ * `lastSynced` first, then the slices from `through` back to `since`.
+ * Always at least one window, so the heavy first-window passes run.
+ */
+export function backfillWindows(
+  since: number,
+  now: number,
+  through: number | null,
+  lastSynced: number | null,
+): BackfillWindow[] {
+  const resumed = through !== null && lastSynced !== null && through < lastSynced
+  const out: BackfillWindow[] = []
+  let until = now
+  if (resumed) {
+    out.push({ since: Math.min(lastSynced, now), until: now, movesThrough: false })
+    until = through
+  }
+  while (until > since) {
+    const from = Math.max(since, until - BACKFILL_SLICE_SECONDS)
+    out.push({ since: from, until, movesThrough: true })
+    until = from
+  }
+  if (out.length === 0) out.push({ since: Math.min(lastSynced ?? since, now), until: now, movesThrough: false })
+  return out
 }
 
 @Injectable()
@@ -216,47 +262,89 @@ export class StripeBackfillService {
     try {
       await setBackfillStatus(this.stripeRepository, stripeAccountId, 'in_progress')
       this.logger.log(`  → status=in_progress  account=${stripeAccountId}`)
+      const { data: claim } =
+        await this.stripeRepository.findBackfillStatusAndStartedAt(stripeAccountId)
+      const claimedAt = (claim?.backfill_started_at as string | null) ?? null
 
       const now = Math.floor(Date.now() / 1000)
       const since = now - BACKFILL_DAYS * 86_400
-
-      // Heavy passes are all on for a backfill — first-time setup needs the
-      // full catalogue (picker), customer table (top-customers tile), and
-      // subscription set (MRR/churn).
-      const result = await ensureSyncedThrough(
-        this.syncRepos(),
-        stripeAccountId,
+      const { data: status } = await this.stripeRepository.findAccountStatus(stripeAccountId)
+      const windows = backfillWindows(
         since,
         now,
-        {
-          includeProducts: true,
-          includeCustomers: true,
-          includeSubscriptions: true,
-          triggeredBy: 'backfill',
-        },
-        this.logger,
+        toUnix(status?.backfilled_through as string | null),
+        toUnix(status?.last_synced_at as string | null),
       )
 
-      const { error: throughErr } = await this.stripeRepository.updateAccount(
-        stripeAccountId,
-        { backfilled_through: new Date(since * 1000).toISOString() },
-      )
-      if (throughErr) {
-        this.logger.warn(`  ⚠ failed to set backfilled_through: ${throughErr.message}`)
+      // Newest window first, with the heavy passes — first-time setup needs
+      // the full catalogue (picker), customer table (top-customers tile),
+      // and subscription set (MRR/churn) — then a week at a time going
+      // back. After each window `backfilled_through` moves back, so a run
+      // that dies (deploy, the job's 2 h limit on a busy account) resumes
+      // where it stopped instead of starting the 90 days over.
+      const total = { products: 0, charges: 0, customers: 0, subs: 0 }
+      for (const [index, w] of windows.entries()) {
+        if (index > 0 && !(await this.stillOwnsBackfill(stripeAccountId, claimedAt))) {
+          this.logger.warn(`  ⚠ backfill: ${stripeAccountId} was taken over by a newer run — stopping`)
+          return
+        }
+        const result = await ensureSyncedThrough(
+          this.syncRepos(),
+          stripeAccountId,
+          w.since,
+          w.until,
+          index === 0
+            ? {
+                includeProducts: true,
+                includeCustomers: true,
+                includeSubscriptions: true,
+                triggeredBy: 'backfill',
+              }
+            : { bumpLastSynced: false, triggeredBy: 'backfill' },
+          this.logger,
+        )
+        total.products += result.productCount ?? 0
+        total.charges += result.chargeCount
+        total.customers += result.customerCount ?? 0
+        total.subs += result.subCount ?? 0
+
+        if (w.movesThrough) {
+          const { error: throughErr } = await this.stripeRepository.updateAccount(
+            stripeAccountId,
+            { backfilled_through: new Date(w.since * 1000).toISOString() },
+          )
+          if (throughErr) {
+            this.logger.warn(`  ⚠ failed to set backfilled_through: ${throughErr.message}`)
+          }
+        }
       }
 
       await setBackfillStatus(this.stripeRepository, stripeAccountId, 'complete')
       this.logger.log(
-        `  ✓ backfillAccount END    account=${stripeAccountId}  products=${result.productCount}  charges=${result.chargeCount}  customers=${result.customerCount}  subs=${result.subCount}  window=${BACKFILL_DAYS}d`,
+        `  ✓ backfillAccount END    account=${stripeAccountId}  products=${total.products}  charges=${total.charges}  customers=${total.customers}  subs=${total.subs}  window=${BACKFILL_DAYS}d`,
       )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       const stack = err instanceof Error ? err.stack : undefined
       this.logger.error(`  ✗ backfillAccount FAILED  account=${stripeAccountId}  msg="${msg}"`)
       if (stack) this.logger.error(stack)
-      await setBackfillStatus(this.stripeRepository, stripeAccountId, 'error', msg).catch(() => {})
+      // Shown to the user (GET …/products, …/status): no internals or secrets.
+      await setBackfillStatus(
+        this.stripeRepository,
+        stripeAccountId,
+        'error',
+        describeConnectionError(err),
+      ).catch(() => {})
       if (exclusive) throw err
     }
+  }
+
+  /** False once another run re-claimed the account (it stamps a new `backfill_started_at`). */
+  private async stillOwnsBackfill(stripeAccountId: string, claimedAt: string | null): Promise<boolean> {
+    if (!claimedAt) return true
+    const { data } = await this.stripeRepository.findBackfillStatusAndStartedAt(stripeAccountId)
+    const current = (data?.backfill_started_at as string | null) ?? null
+    return current === null || current === claimedAt
   }
 
   /**

@@ -160,6 +160,8 @@ export interface StripeSubscriptionPriceRow {
   id: string
   product?: string | null
   unit_amount?: number | null
+  /** Set (and `unit_amount` null) for prices with sub-cent precision, e.g. "0.5". */
+  unit_amount_decimal?: string | null
   currency?: string | null
   recurring?: StripeRecurringRow | null
 }

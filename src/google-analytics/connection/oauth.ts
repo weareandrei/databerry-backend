@@ -30,6 +30,7 @@ import { GoogleAnalyticsRepository } from './google-analytics.repository'
 import { isRejectedGrantStatus, SingleFlight } from '../../common/single-flight'
 import {
   GoogleAnalyticsAdminClient,
+  GoogleAnalyticsAdminError,
   type GAProperty,
 } from '../google-analytics-admin.client'
 import { GoogleOAuthClient, GoogleOAuthHttpError } from '../google-oauth.client'
@@ -37,10 +38,18 @@ import { GoogleOAuthClient, GoogleOAuthHttpError } from '../google-oauth.client'
 export type { GAProperty }
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
-const GOOGLE_SCOPES = [
-  'https://www.googleapis.com/auth/analytics.readonly',
-  'https://www.googleapis.com/auth/webmasters.readonly',
-]
+const ANALYTICS_SCOPE = 'https://www.googleapis.com/auth/analytics.readonly'
+const GOOGLE_SCOPES = [ANALYTICS_SCOPE, 'https://www.googleapis.com/auth/webmasters.readonly']
+
+/**
+ * Google's consent screen lets the user untick each permission. Without the
+ * Analytics one the connection can't read anything, so it isn't saved.
+ * (Search Console is optional — its panel asks for it on its own.)
+ * An absent `scope` field means Google didn't say; assume it was granted.
+ */
+export function grantedAnalytics(scope: string | undefined): boolean {
+  return scope === undefined || scope.split(' ').includes(ANALYTICS_SCOPE)
+}
 
 interface StoredTokens {
   userId: string
@@ -125,8 +134,7 @@ export class GoogleAnalyticsOAuthService {
 
     const userId = stateRow.user_id as string
     const ctx = contextFromStateRow(stateRow)
-    // Reason codes match `OAuthFailureReason` from
-    // `stripe/connection/oauth.ts`. `no-properties` and `select-property`
+    // Reason codes match the frontend's `useOAuthCallback`. `no-properties` and `select-property`
     // are *successful* terminal states (not errors) — the user just has
     // one more thing to do on our side.
     const redirect = (params: Record<string, string | null>) =>
@@ -135,7 +143,7 @@ export class GoogleAnalyticsOAuthService {
 
     try {
       const oauthClient = new GoogleOAuthClient(this.clientId, this.clientSecret)
-      let tokens: { access_token: string; refresh_token?: string; expires_in: number }
+      let tokens: { access_token: string; refresh_token?: string; expires_in: number; scope?: string }
       try {
         tokens = await oauthClient.exchangeAuthorizationCode(code, redirectUri)
       } catch (err) {
@@ -154,6 +162,11 @@ export class GoogleAnalyticsOAuthService {
         return errorRedirect('token_exchange')
       }
 
+      if (!grantedAnalytics(tokens.scope)) {
+        this.logger.warn(fmtOp('GA OAuth: Analytics permission not granted', { userId }))
+        return errorRedirect('missing_scope')
+      }
+
       const tokenExpiry = new Date(Date.now() + tokens.expires_in * 1000).toISOString()
 
       let properties: GAProperty[]
@@ -163,6 +176,10 @@ export class GoogleAnalyticsOAuthService {
         })
       } catch (err) {
         this.logger.error(fmtFailure('GA listProperties (post-OAuth)', err, { userId }))
+        // A failed listing must not read as "no GA4 properties".
+        if (err instanceof GoogleAnalyticsAdminError && err.missingScope) {
+          return errorRedirect('missing_scope')
+        }
         return errorRedirect('account_resolve')
       }
 
@@ -473,7 +490,39 @@ export class GoogleAnalyticsOAuthService {
     if (!data) throw new ConnectionMissingException('google_analytics', connectionId)
   }
 
-  async listPropertiesWithToken(token: string, ctx: LogContext = {}): Promise<GAProperty[]> {
-    return new GoogleAnalyticsAdminClient(token).listProperties(ctx)
+  /**
+   * The property picker's list. A failed listing becomes the same typed
+   * errors the data calls throw (reconnect vs. try later), never an empty
+   * list that says "you have no properties".
+   */
+  async listPropertiesWithToken(
+    token: string,
+    ctx: LogContext & { connectionId: string },
+  ): Promise<GAProperty[]> {
+    try {
+      return await new GoogleAnalyticsAdminClient(token).listProperties(ctx)
+    } catch (err) {
+      if (err instanceof GoogleAnalyticsAdminError) {
+        if (err.status === 401 || err.missingScope) {
+          throw new IntegrationReauthRequiredException(
+            'google_analytics',
+            ctx.connectionId,
+            'Google did not let us list your Analytics properties. Reconnect Google and allow Analytics access.',
+          )
+        }
+        throw new IntegrationUpstreamException(
+          'google_analytics',
+          ctx.connectionId,
+          err.serviceDisabled
+            ? 'The Google Analytics Admin API is not enabled for this app.'
+            : `Google Analytics could not list properties right now (${err.status}). Try again in a moment.`,
+        )
+      }
+      throw new IntegrationUpstreamException(
+        'google_analytics',
+        ctx.connectionId,
+        'Could not reach Google Analytics. Try again in a moment.',
+      )
+    }
   }
 }

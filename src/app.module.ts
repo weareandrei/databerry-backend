@@ -26,6 +26,7 @@ import { SchedulerModule } from './scheduler/scheduler.module'
 import { UserSettingsModule } from './user-settings/user-settings.module'
 import { ProjectSettingsModule } from './project-settings/project-settings.module'
 import { ProjectOverviewModule } from './project-overview/project-overview.module'
+import { DecisionsModule } from './decisions/decisions.module'
 import { ChatModule } from './chat/chat.module'
 import { ContactModule } from './contact/contact.module'
 import { FeedbackModule } from './feedback/feedback.module'
@@ -33,6 +34,8 @@ import { SuggestionsModule } from './suggestions/suggestions.module'
 import { PeopleModule } from './people/people.module'
 import { BillingModule } from './billing/billing.module'
 import { FoundersJoinedModule } from './founders-joined/founders-joined.module'
+import { PushModule } from './push/push.module'
+import { AiInsightsModule } from './ai-insights/ai-insights.module'
 import { ConnectionsRepositoriesModule } from './connections/connections-repositories.module'
 import { ConnectionHealthInterceptor } from './connections/connection-health.interceptor'
 
@@ -69,6 +72,7 @@ import { ConnectionHealthInterceptor } from './connections/connection-health.int
     UserSettingsModule,
     ProjectSettingsModule,
     ProjectOverviewModule,
+    DecisionsModule,
     ChatModule,
     ContactModule,
     FeedbackModule,
@@ -76,6 +80,8 @@ import { ConnectionHealthInterceptor } from './connections/connection-health.int
     PeopleModule,
     BillingModule,
     FoundersJoinedModule,
+    PushModule,
+    AiInsightsModule,
     ConnectionsRepositoriesModule,
   ],
   // Records integration failures on the connection's health — see the interceptor.

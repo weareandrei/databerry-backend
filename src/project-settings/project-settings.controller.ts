@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Put, Req, UseGuards } from '@nestjs/common'
+import { Controller, Get, Param, Put, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { ProjectSettingsService } from './project-settings.service'
 import type { AuthenticatedRequest } from '../common/types'
@@ -11,13 +11,13 @@ export class ProjectSettingsController {
   constructor(private readonly projectSettingsService: ProjectSettingsService) {}
 
   @Get(':projectId')
-  async get(@Param('projectId') projectId: string, @Req() req: AuthenticatedRequest) {
+  async get(@Param('projectId', ParseUUIDPipe) projectId: string, @Req() req: AuthenticatedRequest) {
     return this.projectSettingsService.get(projectId, req.authUser.id)
   }
 
   @Put(':projectId')
   async update(
-    @Param('projectId') projectId: string,
+    @Param('projectId', ParseUUIDPipe) projectId: string,
     @ValidBody(UpdateProjectSettingsBody) dto: UpdateProjectSettingsBody,
     @Req() req: AuthenticatedRequest,
   ) {

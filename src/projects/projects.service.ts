@@ -1,5 +1,6 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { ConnectionsRepository } from '../connections/connections.repository'
+import { PlanLimitsService } from '../connections/plan-limits'
 import { ViewsService } from '../views/views.service'
 import { ProjectsRepository } from './projects.repository'
 
@@ -56,6 +57,7 @@ export class ProjectsService {
     private readonly projectsRepository: ProjectsRepository,
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly viewsService: ViewsService,
+    private readonly planLimits: PlanLimitsService,
   ) {}
 
   async getProjects(userId: string) {
@@ -66,6 +68,8 @@ export class ProjectsService {
   }
 
   async createProject(dto: CreateProjectDto, userId: string) {
+    // The plan's project cap holds here, not only in the app.
+    await this.planLimits.assertCanAddProject(userId)
     const { data, error } = await this.projectsRepository.insert({
       name: dto.name,
       user_id: userId,

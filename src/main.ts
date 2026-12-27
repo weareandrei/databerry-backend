@@ -49,7 +49,8 @@ async function bootstrap() {
     exposedHeaders: ['x-request-id'],
   })
 
-  const port = process.env.PORT ?? 3001
+  // 3008 locally, always: Google and the other sign-ins are told to come back here.
+  const port = process.env.PORT ?? 3008
   await app.listen(port)
 
   boot.log(`Backend running on port ${port}`)

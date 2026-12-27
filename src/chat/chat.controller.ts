@@ -1,3 +1,4 @@
+import { chatErrorForUser } from './chat-errors'
 import { Controller, HttpException, HttpStatus, Logger, Post, Req, UseGuards } from '@nestjs/common'
 import { Throttle } from '@nestjs/throttler'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
@@ -44,20 +45,16 @@ export class ChatController {
       const result = await this.chatService.runAgent(messages, req.authUser.id, tz ?? null)
       return result
     } catch (err) {
-      // Log the full thing for ops (name + stack); send only the
-      // clean, already-extracted message to the client. The chat
-      // service already parses Gemini's JSON error envelopes via
-      // `extractGeminiErrorMessage`, so `err.message` is already
-      // human-readable. Dropping the legacy `Server error —`
-      // prefix means the frontend renders the message verbatim
-      // (in a red bubble), which reads as plain English instead
-      // of "Server error — ApiError: { huge json }".
+      // The full error for us; a plain sentence for the person, which
+      // never carries the model's or a provider's raw text.
       const message = err instanceof Error ? err.message : String(err)
       this.logger.error(
         `chat failed: ${err instanceof Error ? err.name : 'unknown'}: ${message}`,
         err instanceof Error ? err.stack : undefined,
       )
-      throw new HttpException(message, HttpStatus.INTERNAL_SERVER_ERROR)
+      const reply = chatErrorForUser(err)
+      throw new HttpException(reply.message, reply.status)
     }
   }
 }
+

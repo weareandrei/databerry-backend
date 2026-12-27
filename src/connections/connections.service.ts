@@ -1,6 +1,6 @@
 import {
   BadRequestException,
-  Injectable,
+    Injectable,
   InternalServerErrorException,
   Logger,
   NotFoundException,
@@ -19,8 +19,16 @@ import {
 import { OwnershipService } from '../common/ownership.service'
 import { ConnectionsRepository } from './connections.repository'
 import { isInProjectScope } from './connection-scope'
+import { PlanLimitsService } from './plan-limits'
 import { verifyPosthogProjectAccess } from '../posthog/connection/verify'
 import { VercelApiClient } from '../vercel/vercel-api.client'
+import { isMissingSchemaError } from '../common/schema-compat'
+import { startOfUtcDay, WEBHOOK_DAILY_LIMIT } from '../webhooks/webhook-event'
+
+/** A joined row: PostgREST gives an object or a one-item array, depending on the key. */
+function firstJoined<T>(joined: unknown): T | null {
+  return ((Array.isArray(joined) ? joined[0] : joined) as T | undefined) ?? null
+}
 
 /**
  * A validated type config, ready to write once the base row exists.
@@ -66,6 +74,7 @@ export class ConnectionsService {
     private readonly posthogCredentialsService: PosthogCredentialsService,
     private readonly stripeBackfillService: StripeBackfillService,
     private readonly ownership: OwnershipService,
+    private readonly planLimits: PlanLimitsService,
   ) {}
 
   /**
@@ -84,7 +93,7 @@ export class ConnectionsService {
     const rows = projectId
       ? data.filter(row => isInProjectScope(row.project_id as string | null, projectId, 'list'))
       : data
-    return rows.map(this.toCamel)
+    return this.present(rows)
   }
 
   async getConnectionById(connectionId: string, userId: string) {
@@ -94,7 +103,7 @@ export class ConnectionsService {
     )
 
     if (error || !data) throw new NotFoundException('Connection not found')
-    return this.toCamel(data)
+    return (await this.present([data]))[0]
   }
 
   async createConnection(dto: CreateConnectionDto, userId: string) {
@@ -110,10 +119,12 @@ export class ConnectionsService {
     // BEFORE writing anything: a rejected key used to leave a base
     // `connections` row with no credentials, which still counted towards
     // plan limits. Nothing below this line runs unless the config is good.
-    const prepared =
-      dto.config || dto.type === 'webhook'
-        ? await this.prepareTypeConfig(dto.type, dto.config ?? {}, userId)
-        : null
+    // The plan's allowance for this type is checked here, not only in the
+    // app: a direct API call could otherwise add connections past it.
+    await this.planLimits.assertCanAddConnection(userId, dto.type)
+    // Always prepared (the body schema only allows types created here), so
+    // a missing config is a 400 instead of a connection without credentials.
+    const prepared = await this.prepareTypeConfig(dto.type, dto.config ?? {}, userId)
 
     // 1. Insert base connection record
     // project_id: null ⇒ "Common" (shared across all projects).
@@ -281,6 +292,68 @@ export class ConnectionsService {
       )
       throw new Error(error.message)
     }
+  }
+
+  /**
+   * A webhook's recent events, today's use of the daily limit, and whether
+   * it sends phone notifications. Before scripts/2026-12-webhook-events.sql
+   * runs: no events, and `ready: false` so the app can say so.
+   */
+  async getWebhookEvents(connectionId: string, userId: string, limit: number) {
+    await this.getConnectionById(connectionId, userId)
+
+    const [events, today, settings] = await Promise.all([
+      this.connectionsRepository.findWebhookEvents(connectionId, limit),
+      this.connectionsRepository.countWebhookEventsSince(connectionId, startOfUtcDay()),
+      this.connectionsRepository.findWebhookSettings(connectionId),
+    ])
+
+    const firstError = events.error ?? today.error ?? settings.error
+    if (firstError && !isMissingSchemaError(firstError)) {
+      this.logger.warn(`getWebhookEvents failed (connection=${connectionId}): ${firstError.message}`)
+      throw new InternalServerErrorException("Couldn't load this webhook's events. Please try again.")
+    }
+    const ready = !events.error && !today.error
+
+    return {
+      ready,
+      events: (events.data ?? []).map(row => ({
+        id: row.id as string,
+        event: row.event as string,
+        title: (row.title as string | null) ?? null,
+        value: row.value == null ? null : Number(row.value),
+        currency: (row.currency as string | null) ?? null,
+        properties: (row.properties as Record<string, unknown> | null) ?? {},
+        createdAt: row.created_at as string,
+      })),
+      usage: { today: today.count ?? 0, limit: WEBHOOK_DAILY_LIMIT },
+      pushNotifications:
+        (settings.data as { push_notifications?: boolean | null } | null)?.push_notifications !== false,
+    }
+  }
+
+  async updateWebhookSettings(
+    connectionId: string,
+    userId: string,
+    patch: { pushNotifications: boolean },
+  ) {
+    const connection = await this.getConnectionById(connectionId, userId)
+    if (connection.type !== 'webhook') throw new NotFoundException('Webhook not found')
+
+    const { error } = await this.connectionsRepository.updateWebhookPushNotifications(
+      connectionId,
+      patch.pushNotifications,
+    )
+    if (error) {
+      this.logger.warn(`updateWebhookSettings failed (connection=${connectionId}): ${error.message}`)
+      if (isMissingSchemaError(error)) {
+        throw new BadRequestException(
+          'Notifications need a database update first (scripts/2026-12-webhook-events.sql).',
+        )
+      }
+      throw new InternalServerErrorException("Couldn't save the setting. Please try again.")
+    }
+    return { pushNotifications: patch.pushNotifications }
   }
 
   /**
@@ -540,6 +613,25 @@ export class ConnectionsService {
     return null
   }
 
+  /**
+   * Rows as the client sees them, plus `stripeTestMode`: Stripe keeps test
+   * data under its own dashboard URLs, so "Check in Stripe" has to know.
+   */
+  private async present(rows: Record<string, unknown>[]) {
+    const connections = rows.map(row => this.toCamel(row))
+    const accountIds = connections.flatMap(c => c.stripeAccountId ?? [])
+    if (accountIds.length === 0) return connections
+
+    const { data, error } = await this.connectionsRepository.findStripeAccountModes(accountIds)
+    // Only affects a link, so never fail the list over it.
+    if (error) this.logger.warn(`Stripe account mode lookup failed: ${error.message}`)
+    const testAccounts = new Set((data ?? []).filter(a => a.livemode === false).map(a => a.id))
+    return connections.map(c => ({
+      ...c,
+      stripeTestMode: c.stripeAccountId != null && testAccounts.has(c.stripeAccountId),
+    }))
+  }
+
   private toCamel(row: Record<string, unknown>) {
     // Supabase may return one-to-one embedded resources as a plain object (not array)
     // when a unique constraint exists on the FK column. Handle both shapes defensively.
@@ -567,6 +659,16 @@ export class ConnectionsService {
       ? (mcpRaw as { server_url: string; auth_type: string }[])[0]
       : (mcpRaw as { server_url: string; auth_type: string } | null)
 
+    // Where this connection lives at the provider, so a widget can link to the
+    // same data there. Ids only; the credentials in these tables never leave.
+    const posthogRow = firstJoined<{ project_id: string | number; host: string | null }>(
+      row.connections_posthog,
+    )
+    const stripeRow =
+      firstJoined<{ stripe_account_id: string | null }>(row.connections_stripe) ??
+      firstJoined<{ stripe_account_id: string | null }>(row.connections_stripe_manual)
+    const sentryRow = firstJoined<{ org_slug: string | null }>(row.connections_sentry)
+
     return {
       id: row.id,
       name: row.name,
@@ -582,6 +684,10 @@ export class ConnectionsService {
       vercelProjectName: vercelRow?.project_name ?? null,
       mcpServerUrl: mcpRow?.server_url ?? null,
       mcpAuthType: mcpRow?.auth_type ?? null,
+      posthogHost: posthogRow?.host ?? null,
+      posthogProjectId: posthogRow?.project_id != null ? String(posthogRow.project_id) : null,
+      stripeAccountId: stripeRow?.stripe_account_id ?? null,
+      sentryOrgSlug: sentryRow?.org_slug ?? null,
       // Health (scripts/2026-12-connection-health.sql). The list query
       // selects `*`, so these are simply null until the script is applied.
       status: (row.status as string | null | undefined) ?? null,

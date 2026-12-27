@@ -11,11 +11,12 @@ import type {
  * weekly and daily plans contribute a non-integer monthly value, but it's
  * the only consistent way to compare a $1/day plan against a $30/month plan.
  *
- * MULTIPLIER[interval] = "how many of this interval fit into one month"
- *   - day:   30.437  (avg days per month, 365.25 / 12)
- *   - week:  4.345   (avg weeks per month)
+ * MONTHS_PER_INTERVAL[interval] = how many months one interval lasts
+ *   - day:   1/30.437  (avg days per month, 365.25 / 12)
+ *   - week:  1/4.345   (avg weeks per month)
  *   - month: 1
- *   - year:  1/12
+ *   - year:  12
+ * A price billed every `interval_count` intervals lasts that many times as long.
  */
 const MONTHS_PER_INTERVAL: Record<'day' | 'week' | 'month' | 'year', number> = {
   day: 1 / 30.437,
@@ -51,16 +52,23 @@ export function computeMonthlyAmountCents(sub: StripeSubscriptionRow): number {
 function monthlyContributionCents(item: StripeSubscriptionItemRow): number {
   const price = item.price
   if (!price?.recurring) return 0
-  if (typeof price.unit_amount !== 'number') return 0
+  // Sub-cent prices (e.g. $0.005/seat) only have `unit_amount_decimal`.
+  // Tiered prices have neither — their amount depends on tiers we can't
+  // expand in the list call, so they count as 0.
+  const unitAmount =
+    typeof price.unit_amount === 'number' ? price.unit_amount : Number(price.unit_amount_decimal)
+  if (!Number.isFinite(unitAmount)) return 0
 
   const intervalCount = price.recurring.interval_count || 1
+  // A cycle of 3 months is 3× as long as one month (dividing by the count
+  // made a $300/quarter plan read as $900/month instead of $100).
   const monthsPerCycle =
-    MONTHS_PER_INTERVAL[price.recurring.interval] / intervalCount
+    MONTHS_PER_INTERVAL[price.recurring.interval] * intervalCount
   if (!monthsPerCycle) return 0
 
   const quantity = item.quantity ?? 1
   // unit_amount is per cycle. monthly = unit_amount * qty / cycle-length-in-months.
-  return (price.unit_amount * quantity) / monthsPerCycle
+  return (unitAmount * quantity) / monthsPerCycle
 }
 
 /**

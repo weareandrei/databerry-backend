@@ -3,8 +3,9 @@ import { SupabaseService } from '../supabase/supabase.service'
 import { isMissingTableError, warnOnce } from './schema-compat'
 
 /**
- * Idempotency ledger for Stripe webhooks (both the Connect endpoint
- * `/webhooks/stripe` and the billing endpoint `/billing/webhook`).
+ * Idempotency ledger for the Stripe billing webhook (`/billing/webhook`).
+ * The `connect` source belongs to the archived Connect endpoint — see
+ * `src/stripe/README.md`.
  *
  * Stripe delivers at-least-once and retries on any non-2xx, so the same
  * `event.id` can arrive more than once. Controllers check `isProcessed`

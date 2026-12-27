@@ -42,7 +42,10 @@ export async function verifyPosthogProjectAccess(
     logger.warn(`PostHog verify: request failed: ${String(err)}`)
     throw new BadGatewayException("Couldn't reach PostHog. Check the region / host and try again.")
   }
-  if (res.ok) return
+  if (res.ok) {
+    await checkKeyScopes(host, apiKey)
+    return
+  }
 
   const body = (await res.json().catch(() => ({}))) as { detail?: unknown }
   logger.warn(`PostHog verify ${res.status}: ${JSON.stringify(body).slice(0, 300)}`)
@@ -64,5 +67,50 @@ export async function verifyPosthogProjectAccess(
   throw new BadGatewayException(
     "Couldn't reach PostHog. Give it a moment and try again — if it keeps failing, the " +
       'region might be wrong (US vs. EU).',
+  )
+}
+
+/**
+ * Read scopes every PostHog feature needs: Query (every chart and panel),
+ * Person (the People sync), Event definition (the event pickers). Project
+ * read is already proven by the project check above.
+ */
+export const REQUIRED_POSTHOG_SCOPES = ['query:read', 'person:read', 'event_definition:read'] as const
+
+/** The required scopes a key's `scopes` list lacks (`*` means all). */
+export function missingPosthogScopes(scopes: unknown): string[] {
+  if (!Array.isArray(scopes)) return []
+  if (scopes.includes('*')) return []
+  // A write scope includes read.
+  const has = (s: string) => scopes.includes(s) || scopes.includes(s.replace(/:read$/, ':write'))
+  return REQUIRED_POSTHOG_SCOPES.filter(s => !has(s))
+}
+
+/**
+ * Reject a key that can see the project but is missing a scope we need.
+ * Without this the connection saves fine, then every chart fails with 403
+ * and the connection shows "reconnect" with no hint why. Best-effort: if
+ * PostHog won't describe the key (older self-hosted), the check is skipped.
+ */
+async function checkKeyScopes(host: string, apiKey: string): Promise<void> {
+  let scopes: unknown
+  try {
+    const res = await safeFetch(
+      `${host.replace(/\/$/, '')}/api/personal_api_keys/@current/`,
+      { headers: { Authorization: `Bearer ${apiKey}` } },
+      { trustedHosts: POSTHOG_CLOUD_HOSTS },
+    )
+    if (!res.ok) return
+    scopes = ((await res.json().catch(() => ({}))) as { scopes?: unknown }).scopes
+  } catch (err) {
+    logger.warn(`PostHog verify: scope check skipped: ${String(err)}`)
+    return
+  }
+  const missing = missingPosthogScopes(scopes)
+  if (missing.length === 0) return
+  throw new BadRequestException(
+    `This PostHog API key is missing ${missing.length === 1 ? 'a permission' : 'permissions'} ` +
+      `Databerry needs: ${missing.join(', ')}. In PostHog, edit the personal API key (or create a ` +
+      'new one) and give it read access to Query, Person, Event definition and Project.',
   )
 }

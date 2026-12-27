@@ -141,7 +141,31 @@ export async function upsertCharge(
   stripeAccountId: string,
   charge: StripeChargeRow,
 ): Promise<void> {
-  const { error } = await stripeRepo.upsertCharge({
+  const { error } = await stripeRepo.upsertCharge(chargeRow(stripeAccountId, charge))
+
+  if (error) throw new Error(`stripe_charges upsert: ${error.message}`)
+}
+
+/**
+ * Upsert one page of charges in one round-trip (a 90-day backfill of a
+ * busy account is ~100k charges — one request each was most of its time).
+ * Idempotent on `id`. Empty array is a no-op.
+ */
+export async function upsertCharges(
+  stripeRepo: StripeRepository,
+  stripeAccountId: string,
+  charges: StripeChargeRow[],
+): Promise<void> {
+  if (charges.length === 0) return
+  const { error } = await stripeRepo.upsertCharges(
+    charges.map(c => chargeRow(stripeAccountId, c)),
+  )
+
+  if (error) throw new Error(`stripe_charges upsert: ${error.message}`)
+}
+
+function chargeRow(stripeAccountId: string, charge: StripeChargeRow): Record<string, unknown> {
+  return {
     id: charge.id,
     stripe_account_id: stripeAccountId,
     amount: charge.amount,
@@ -155,9 +179,7 @@ export async function upsertCharge(
         ? charge.invoice
         : charge.invoice?.id ?? null,
     customer_id: charge.customer,
-  })
-
-  if (error) throw new Error(`stripe_charges upsert: ${error.message}`)
+  }
 }
 
 /**
@@ -238,14 +260,18 @@ export async function setBackfillStatus(
 }
 
 /**
- * Sets `last_synced_at = NOW()` (not status — used by reconcile).
+ * Sets `last_synced_at` (not status). `at` is when the synced window ended:
+ * the next live sync starts from there. Stamping the time the sync
+ * *finished* instead skipped every charge made while it ran (minutes on a
+ * backfill) until the nightly reconcile.
  */
 export async function bumpLastSyncedAt(
   stripeRepo: StripeRepository,
   stripeAccountId: string,
+  at: Date = new Date(),
 ): Promise<void> {
   const { error } = await stripeRepo.updateAccount(stripeAccountId, {
-    last_synced_at: new Date().toISOString(),
+    last_synced_at: at.toISOString(),
   })
 
   if (error) throw new Error(`stripe_accounts last_synced_at: ${error.message}`)

@@ -1,4 +1,4 @@
-import { pickPrimaryCurrency, splitByCurrency } from './currency'
+import { minorUnits, pickPrimaryCurrency, splitByCurrency } from './currency'
 
 describe('pickPrimaryCurrency', () => {
   it('prefers the account default currency', () => {
@@ -48,5 +48,25 @@ describe('splitByCurrency', () => {
   it('keeps everything when the primary currency is unknown', () => {
     const rows = [{ currency: 'usd', amount: 1 }]
     expect(splitByCurrency(rows, null).kept).toBe(rows)
+  })
+})
+
+describe('minorUnits', () => {
+  it("uses Stripe's decimals: 2 by default, 0 for JPY / KRW, 3 for KWD", () => {
+    expect(minorUnits('usd')).toBe(100)
+    expect(minorUnits('EUR')).toBe(100)
+    expect(minorUnits('jpy')).toBe(1)
+    expect(minorUnits('krw')).toBe(1)
+    expect(minorUnits('vnd')).toBe(1)
+    expect(minorUnits('kwd')).toBe(1000)
+  })
+
+  it('follows Stripe where it differs from ISO: ISK amounts are sent ×100', () => {
+    expect(minorUnits('isk')).toBe(100)
+  })
+
+  it('defaults to 100 when the currency is unknown', () => {
+    expect(minorUnits(null)).toBe(100)
+    expect(minorUnits('')).toBe(100)
   })
 })

@@ -1,15 +1,25 @@
 import { Controller, Get, Post, Req, UseGuards } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { AccountsService } from './accounts.service'
+import { FirstStepsService } from './first-steps.service'
 
 @Controller('accounts')
 @UseGuards(SupabaseAuthGuard)
 export class AccountsController {
-  constructor(private readonly accountsService: AccountsService) {}
+  constructor(
+    private readonly accountsService: AccountsService,
+    private readonly firstSteps: FirstStepsService,
+  ) {}
 
   @Get('me')
   getMe(@Req() req: any) {
     return this.accountsService.getOrCreateAccount(req.authUser.id)
+  }
+
+  /** What a new user has already done — the home page's getting-started list. */
+  @Get('first-steps')
+  getFirstSteps(@Req() req: any) {
+    return this.firstSteps.get(req.authUser.id)
   }
 
   /**

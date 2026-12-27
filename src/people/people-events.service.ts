@@ -25,7 +25,7 @@ export interface ObservedEvent {
 /**
  * Event-ingestion writer for the people graph (Phase 3).
  *
- * The identity initializers (Stripe / PostHog) call `recordEvents`
+ * The Stripe sync calls `recordEvents`
  * after `upsertPerson` resolves a person, handing over that person's
  * observed events. We:
  *   1. resolve each event's `event_definition` (get-or-create, cached
@@ -90,59 +90,6 @@ export class PeopleEventsService {
 
     const { error } = await this.peopleRepository.upsertEvents(rows)
     if (error) throw new Error(error.message)
-    return rows.length
-  }
-
-  /**
-   * Persist a batch of events spanning MANY people at once — each event
-   * carries its own `personId`. The bulk path: the PostHog sync fetches
-   * everyone's events in one query, resolves each to a person, and hands
-   * the whole lot here. Definitions resolve once (cached in `eventDefinitionsCache`);
-   * the upsert is chunked so a large delta can't blow the request-size
-   * limit. Idempotent on (connection_id, source_event_id), like
-   * `recordEvents`.
-   */
-  async recordEventsBatch(
-    userId: string,
-    projectId: string,
-    connectionId: string,
-    source: string,
-    events: (ObservedEvent & { personId: string })[],
-    eventDefinitionsCache: Map<string, string>,
-  ): Promise<number> {
-    if (events.length === 0) return 0
-
-    const rows: Record<string, unknown>[] = []
-    for (const event of events) {
-      if (!event.sourceEventId || !event.occurredAt || !event.personId) continue
-      const eventDefinitionId = await this.getOrCreateDefinition(
-        userId,
-        projectId,
-        connectionId,
-        source,
-        event.eventKey,
-        event.displayName ?? null,
-        eventDefinitionsCache,
-      )
-      rows.push({
-        project_id: projectId,
-        user_id: userId,
-        person_id: event.personId,
-        event_definition_id: eventDefinitionId,
-        connection_id: connectionId,
-        source_event_id: event.sourceEventId,
-        occurred_at: event.occurredAt,
-        properties: event.properties ?? {},
-      })
-    }
-    if (rows.length === 0) return 0
-
-    // Chunk the upsert — one giant insert can exceed the payload limit.
-    const CHUNK = 1000
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      const { error } = await this.peopleRepository.upsertEvents(rows.slice(i, i + CHUNK))
-      if (error) throw new Error(error.message)
-    }
     return rows.length
   }
 

@@ -14,7 +14,8 @@ import {
  *                   `invalid_grant`, revoked token / key). Reconnecting
  *                   (or pasting a new key) is the fix.
  *   needs_setup   — credentials work but the connection isn't configured
- *                   enough to query (GA with no property selected).
+ *                   enough to query (GA with no property selected, or a
+ *                   GA property / PostHog project that's gone).
  *   error         — anything else (5xx, 429, network, bad response).
  *                   Usually transient; reconnecting doesn't help.
  */
@@ -22,6 +23,7 @@ export type ConnectionStatus = 'ok' | 'needs_reauth' | 'needs_setup' | 'error'
 export type ConnectionErrorKind = Exclude<ConnectionStatus, 'ok'>
 
 const MAX_MESSAGE_LENGTH = 200
+const USER_MESSAGE_MAX_LENGTH = 400
 
 /** HTTP status carried by an error, if any (Nest exceptions + our provider errors). */
 function statusOf(err: unknown): number | null {
@@ -45,6 +47,30 @@ function rawMessage(err: unknown): string {
   return typeof err === 'string' ? err : ''
 }
 
+/**
+ * Provider errors that already know what went wrong (`PosthogApiError`:
+ * `reason` + a `userMessage` sentence the user can act on). Duck-typed so
+ * this file doesn't depend on each provider's client.
+ */
+function reasonOf(err: unknown): string | null {
+  const reason = (err as { reason?: unknown } | null)?.reason
+  return typeof reason === 'string' ? reason : null
+}
+
+function userMessageOf(err: unknown): string | null {
+  try {
+    const message = (err as { userMessage?: unknown } | null)?.userMessage
+    return typeof message === 'string' && message ? message : null
+  } catch {
+    return null
+  }
+}
+
+/** Fixed by a new key / more access → reconnect. */
+const REAUTH_REASONS = new Set(['invalid_key', 'missing_permission', 'no_project_access'])
+/** The key works but points at something gone (deleted project, other region) → pick again. */
+const SETUP_REASONS = new Set(['project_not_found'])
+
 const AUTH_MESSAGE =
   /\binvalid_grant\b|\brevoked\b|rejected the credentials|invalid api key|\b(?:HTTP|status|error)[ :]*40[13]\b/i
 
@@ -58,6 +84,9 @@ export function classifyConnectionError(err: unknown): ConnectionErrorKind {
   if (err instanceof ConnectionNeedsSetupException) return 'needs_setup'
   if (err instanceof IntegrationReauthRequiredException) return 'needs_reauth'
   if (err instanceof IntegrationUpstreamException) return 'error'
+  const reason = reasonOf(err)
+  if (reason && SETUP_REASONS.has(reason)) return 'needs_setup'
+  if (reason && REAUTH_REASONS.has(reason)) return 'needs_reauth'
   const status = statusOf(err)
   if (status === 401 || status === 403) return 'needs_reauth'
   if (AUTH_MESSAGE.test(rawMessage(err))) return 'needs_reauth'
@@ -74,7 +103,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
  * JWTs, our `v1:` ciphertexts, `token=` / `secret=` style params, and any
  * other long opaque string), single line, at most 200 chars.
  */
-export function sanitizeErrorMessage(message: string): string {
+export function sanitizeErrorMessage(message: string, maxLength = MAX_MESSAGE_LENGTH): string {
   let out = String(message ?? '')
   const bodyStart = out.search(/[{[<]/)
   if (bodyStart >= 0) out = out.slice(0, bodyStart)
@@ -92,7 +121,7 @@ export function sanitizeErrorMessage(message: string): string {
     .replace(/[A-Za-z0-9_\-+=]{32,}/g, m => (UUID.test(m) ? m : '[redacted]'))
     .trim()
     .replace(/[:\s-]+$/, '')
-  if (out.length > MAX_MESSAGE_LENGTH) out = `${out.slice(0, MAX_MESSAGE_LENGTH - 1)}…`
+  if (out.length > maxLength) out = `${out.slice(0, maxLength - 1)}…`
   return out
 }
 
@@ -105,5 +134,9 @@ const DEFAULT_MESSAGES: Record<ConnectionErrorKind, string> = {
 /** Short, safe, user-readable description of `err` for `last_error`. */
 export function describeConnectionError(err: unknown, kind = classifyConnectionError(err)): string {
   if (err instanceof IntegrationReauthRequiredException) return DEFAULT_MESSAGES.needs_reauth
+  // The provider's own sentence beats "PostHog API error 403". Longer cap:
+  // it may end with the provider's detail (e.g. the missing scope).
+  const userMessage = userMessageOf(err)
+  if (userMessage) return sanitizeErrorMessage(userMessage, USER_MESSAGE_MAX_LENGTH) || DEFAULT_MESSAGES[kind]
   return sanitizeErrorMessage(rawMessage(err)) || DEFAULT_MESSAGES[kind]
 }

@@ -1,10 +1,25 @@
-import { Injectable, Logger, UnauthorizedException } from '@nestjs/common'
+import {
+  HttpException,
+  HttpStatus,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  UnauthorizedException,
+} from '@nestjs/common'
 import { createHash } from 'crypto'
-import { isMissingFunctionError, warnOnce } from '../common/schema-compat'
+import { isMissingFunctionError, isMissingTableError, warnOnce } from '../common/schema-compat'
 import { todayInTz } from '../common/tz'
 import { UserTimezoneService } from '../common/user-timezone.service'
 import { ViewsRepository } from '../views/views.repository'
+import { PushService } from '../push/push.service'
 import { WebhooksRepository } from './webhooks.repository'
+import {
+  parseWebhookEvent,
+  pushBodyFor,
+  startOfUtcDay,
+  WEBHOOK_DAILY_LIMIT,
+  type WebhookEventInput,
+} from './webhook-event'
 
 @Injectable()
 export class CustomWebhookService {
@@ -14,13 +29,19 @@ export class CustomWebhookService {
     private readonly webhooksRepository: WebhooksRepository,
     private readonly viewsRepository: ViewsRepository,
     private readonly userTimezone: UserTimezoneService,
+    private readonly pushService: PushService,
   ) {}
 
+  /**
+   * One call from the customer's own product. Checks the key, applies the
+   * daily limit, saves the event, updates the webhook's counter / gauge
+   * views, and sends a phone notification (in the background).
+   */
   async handleCustomWebhook(
     webhookId: string,
     apiKey: string,
     body: Record<string, unknown>,
-  ): Promise<void> {
+  ): Promise<{ id: string | null; remainingToday: number | null }> {
     const { data: webhookRow, error: webhookError } =
       await this.webhooksRepository.findByWebhookId(webhookId)
 
@@ -42,15 +63,98 @@ export class CustomWebhookService {
       throw new UnauthorizedException('Invalid API key')
     }
 
-    const { data: views } = await this.viewsRepository.findByConnectionId(connectionId)
+    const input = parseWebhookEvent(body)
+    const saved = await this.saveEvent(connectionId, input)
 
-    if (!views || views.length === 0) {
-      this.logger.log(`  → No views found for custom webhook connection: ${connectionId}`)
-      return
+    await this.updateViews(connectionId, body)
+
+    const pushOn = (webhookRow as { push_notifications?: boolean | null }).push_notifications !== false
+    if (pushOn && input.notify) {
+      void this.notifyOwner(connectionId, input)
     }
 
+    return saved
+  }
+
+  /**
+   * Daily limit, then insert. Until scripts/2026-12-webhook-events.sql is
+   * applied there is no table: nothing is stored and nothing is limited.
+   */
+  private async saveEvent(
+    connectionId: string,
+    input: WebhookEventInput,
+  ): Promise<{ id: string | null; remainingToday: number | null }> {
+    const { count, error: countError } = await this.webhooksRepository.countEventsSince(
+      connectionId,
+      startOfUtcDay(),
+    )
+    if (countError) {
+      if (isMissingTableError(countError)) {
+        warnOnce(
+          this.logger,
+          'webhook_events',
+          'webhook_events table is missing — webhook calls are not saved or limited. ' +
+            'Apply scripts/2026-12-webhook-events.sql.',
+        )
+        return { id: null, remainingToday: null }
+      }
+      this.logger.error(`  ✗ Couldn't count today's webhook calls\n  ${countError.message}`)
+      throw new InternalServerErrorException("Couldn't save the event. Please try again.")
+    }
+
+    const usedToday = count ?? 0
+    if (usedToday >= WEBHOOK_DAILY_LIMIT) {
+      throw new HttpException(
+        `Daily limit of ${WEBHOOK_DAILY_LIMIT.toLocaleString('en-US')} calls reached. Resets at 00:00 UTC.`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      )
+    }
+
+    const { data, error } = await this.webhooksRepository.insertEvent({
+      connection_id: connectionId,
+      event: input.event,
+      title: input.title,
+      value: input.value,
+      currency: input.currency,
+      properties: input.properties,
+    })
+    if (error || !data) {
+      this.logger.error(`  ✗ Failed to save webhook event\n  ${error?.message ?? 'no row returned'}`)
+      throw new InternalServerErrorException("Couldn't save the event. Please try again.")
+    }
+    return { id: data.id as string, remainingToday: WEBHOOK_DAILY_LIMIT - usedToday - 1 }
+  }
+
+  /** Push to the owner's phones: "Tameen" — "New customer: Acme · $1,200.00". */
+  private async notifyOwner(connectionId: string, input: WebhookEventInput): Promise<void> {
+    try {
+      const { data: connection } = await this.webhooksRepository.findConnection(connectionId)
+      if (!connection?.user_id) return
+      let heading = (connection.name as string | null) ?? 'Databerry'
+      if (connection.project_id) {
+        const { data: project } = await this.webhooksRepository.findProjectName(
+          connection.project_id as string,
+        )
+        if (project?.name) heading = project.name as string
+      }
+      await this.pushService.sendToUser(connection.user_id as string, {
+        title: heading,
+        body: pushBodyFor(input),
+        data: { type: 'webhook_event', connectionId, projectId: connection.project_id ?? null },
+      })
+    } catch (err) {
+      this.logger.warn(`  ⚠ Webhook push failed (connection=${connectionId}): ${String(err)}`)
+    }
+  }
+
+  /** The webhook's counter / gauge views (custom widgets fed by this URL). */
+  private async updateViews(connectionId: string, body: Record<string, unknown>): Promise<void> {
+    const { data: views } = await this.viewsRepository.findByConnectionId(connectionId)
+
+    if (!views || views.length === 0) return
+
     this.logger.log(
-      `\n  ► handleCustomWebhook\n  webhookId    : ${webhookId}\n  connectionId : ${connectionId}\n  views        : ${views.length}`,
+      `\n  ► handleCustomWebhook views\n  connectionId : ${connectionId}\n  views        : ${views.length}`,
     )
 
     // No request tz on an inbound webhook: bucket into "today" in the view

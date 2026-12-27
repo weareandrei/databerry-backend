@@ -107,7 +107,7 @@ export class CalendlyOAuthService {
     const codeVerifier = stateRow.code_verifier as string
     const ctx = contextFromStateRow(stateRow)
     // Wire shape `?calendly=error&reason=<code>`; reason codes match
-    // `OAuthFailureReason` from `stripe/connection/oauth.ts`.
+    // the frontend's `useOAuthCallback`.
     const errorRedirect = (reason: string) =>
       buildOAuthRedirect(ctx.returnTo, { calendly: 'error', reason })
 
