@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable, Logger, Optional } from '@nestjs/common'
+import { DataAccessService } from '../billing/data-access.service'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { ConnectionHealthService } from '../connections/connection-health.service'
 import { decryptForUser } from '../common/crypto/encryption'
@@ -31,13 +32,24 @@ export class McpService {
   constructor(
     private readonly connectionsRepository: ConnectionsRepository,
     private readonly health: ConnectionHealthService,
+    @Optional() private readonly dataAccess?: DataAccessService,
   ) {}
+
+  /**
+   * Paid-only + plan: MCP servers are called only while the account's data
+   * is active and its plan includes MCP (Pro, not Starter). The servers
+   * stay saved; they're just not used.
+   */
+  private async mcpAllowed(userId: string): Promise<boolean> {
+    return this.dataAccess ? this.dataAccess.canUseConnectionType(userId, 'mcp') : true
+  }
 
   async listForUser(userId: string): Promise<Array<{
     connectionId: string
     name: string
     projectId: string | null
   }>> {
+    if (!(await this.mcpAllowed(userId))) return []
     const { data, error } = await this.connectionsRepository.findMcpByUserId(userId)
 
     if (error) {
@@ -96,6 +108,8 @@ export class McpService {
   }
 
   async listTools(connectionId: string, userId: string): Promise<McpToolDefinition[]> {
+    // Not a connection failure: don't touch its health.
+    if (!(await this.mcpAllowed(userId))) return []
     try {
       const config = await this.hydrateConfig(connectionId, userId)
       const client = new McpClient(config)
@@ -119,6 +133,9 @@ export class McpService {
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<unknown> {
+    if (!(await this.mcpAllowed(userId))) {
+      throw new Error('MCP servers are not available on your current plan.')
+    }
     const config = await this.hydrateConfig(connectionId, userId)
     const client = new McpClient(config)
     try {

@@ -13,6 +13,7 @@ import {
   ParseUUIDPipe,
 } from '@nestjs/common'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
+import { RequiresDataAccess } from '../billing/data-access.guard'
 import { ConnectionsService } from './connections.service'
 import type { AuthenticatedRequest } from '../common/types'
 import { ValidBody } from '../common/validation/zod.pipe'
@@ -67,6 +68,7 @@ export class ConnectionsController {
     return this.connectionsService.updateConnectionProject(id, dto, req.authUser.id)
   }
 
+  @RequiresDataAccess()
   @Get(':id/posthog/event-definitions')
   getPosthogEventDefinitions(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthenticatedRequest) {
     return this.connectionsService.getPosthogEventDefinitions(id, req.authUser.id)

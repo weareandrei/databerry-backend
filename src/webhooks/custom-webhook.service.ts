@@ -4,8 +4,10 @@ import {
   Injectable,
   InternalServerErrorException,
   Logger,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common'
+import { DataAccessService } from '../billing/data-access.service'
 import { createHash } from 'crypto'
 import { isMissingFunctionError, isMissingTableError, warnOnce } from '../common/schema-compat'
 import { todayInTz } from '../common/tz'
@@ -30,6 +32,7 @@ export class CustomWebhookService {
     private readonly viewsRepository: ViewsRepository,
     private readonly userTimezone: UserTimezoneService,
     private readonly pushService: PushService,
+    @Optional() private readonly dataAccess?: DataAccessService,
   ) {}
 
   /**
@@ -41,7 +44,7 @@ export class CustomWebhookService {
     webhookId: string,
     apiKey: string,
     body: Record<string, unknown>,
-  ): Promise<{ id: string | null; remainingToday: number | null }> {
+  ): Promise<{ id: string | null; remainingToday: number | null; ignored?: 'DATA_PAUSED' }> {
     const { data: webhookRow, error: webhookError } =
       await this.webhooksRepository.findByWebhookId(webhookId)
 
@@ -63,6 +66,14 @@ export class CustomWebhookService {
       throw new UnauthorizedException('Invalid API key')
     }
 
+    // Paid-only: a paused account (or a plan without the API, e.g. Starter)
+    // gets a 200 so the sender doesn't retry, but nothing is recorded.
+    // Checked after the key, so the answer tells a stranger nothing.
+    if (!(await this.isRecording(connectionId))) {
+      this.logger.log(`  Webhook ${webhookId} acknowledged, not recorded (data paused / plan)`)
+      return { id: null, remainingToday: null, ignored: 'DATA_PAUSED' }
+    }
+
     const input = parseWebhookEvent(body)
     const saved = await this.saveEvent(connectionId, input)
 
@@ -74,6 +85,14 @@ export class CustomWebhookService {
     }
 
     return saved
+  }
+
+  private async isRecording(connectionId: string): Promise<boolean> {
+    if (!this.dataAccess) return true
+    const { data: connection, error } = await this.webhooksRepository.findConnection(connectionId)
+    // Can't tell the owner: record as before (fail open).
+    if (error || !connection?.user_id) return true
+    return this.dataAccess.canUseConnectionType(connection.user_id as string, 'webhook')
   }
 
   /**

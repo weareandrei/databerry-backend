@@ -1,5 +1,5 @@
-import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common'
-import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
+import { Controller, Get, Query, Req } from '@nestjs/common'
+import { RequiresDataAccess } from '../../billing/data-access.guard'
 import { SentryViewsService } from './views.service'
 import type { IssuesPeriod, IssuesSort } from './live/issues-list'
 import type { AuthenticatedRequest } from '../../common/types'
@@ -7,7 +7,7 @@ import type { AuthenticatedRequest } from '../../common/types'
 const ALLOWED_PERIODS: IssuesPeriod[] = ['24h', '7d', '30d', '90d']
 const ALLOWED_SORTS: IssuesSort[] = ['recent', 'frequent']
 
-@UseGuards(SupabaseAuthGuard)
+@RequiresDataAccess()
 @Controller('sentry/views')
 export class SentryViewsController {
   constructor(private readonly sentryViewsService: SentryViewsService) {}

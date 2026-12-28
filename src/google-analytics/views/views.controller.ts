@@ -1,10 +1,10 @@
-import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common'
-import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
+import { Controller, Get, Query, Req } from '@nestjs/common'
+import { RequiresDataAccess } from '../../billing/data-access.guard'
 import { GoogleAnalyticsViewsService } from './views.service'
 import { parseBucketSize } from '../../common/validation/bucket-size'
 import type { AuthenticatedRequest } from '../../common/types'
 
-@UseGuards(SupabaseAuthGuard)
+@RequiresDataAccess()
 @Controller('google-analytics/views')
 export class GoogleAnalyticsViewsController {
   constructor(private readonly gaViewsService: GoogleAnalyticsViewsService) {}

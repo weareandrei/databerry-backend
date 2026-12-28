@@ -35,11 +35,8 @@ export class AccountsController {
   }
 
   /**
-   * Stamp `trial_started_at` / `trial_ends_at` (now / now + 7 days).
-   * Fired by the dashboard's `<TrialKickoff>` on the user's FIRST
-   * post-onboarding hub visit — the trial clock deliberately does
-   * not start at signup. Idempotent + race-safe (see service); paid
-   * `plan_id`s are exempt. Returns the (possibly unchanged) account.
+   * Retired (the trial starts through Stripe Checkout now). A no-op that
+   * returns the account, for older app versions that still call it.
    */
   @Post('me/start-trial')
   startTrial(@Req() req: any) {

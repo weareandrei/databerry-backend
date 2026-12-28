@@ -3,7 +3,9 @@ import {
   BadRequestException,
   Injectable,
   Logger,
+  Optional,
 } from '@nestjs/common'
+import { DataAccessService } from '../billing/data-access.service'
 import { JobsService } from '../jobs/jobs.service'
 import { QUEUES, type PeopleSyncJob } from '../jobs/queues'
 import { ConnectionsRepository } from '../connections/connections.repository'
@@ -57,13 +59,23 @@ export class PeopleSyncService {
     private readonly health: ConnectionHealthService,
     private readonly scope: ConnectionScopeService,
     private readonly jobs: JobsService,
+    @Optional() private readonly dataAccess?: DataAccessService,
   ) {
     // Every project sync runs as a `people-sync` job keyed by user+project:
     // one at a time per project across all instances, retried on failure,
     // and not lost on a deploy.
-    jobs.register<PeopleSyncJob>(QUEUES.peopleSync, ({ userId, projectId }) =>
-      this.syncPeopleForProject(userId, projectId),
-    )
+    jobs.register<PeopleSyncJob>(QUEUES.peopleSync, async ({ userId, projectId }) => {
+      // Paid-only: no new people for a paused account (queued before it paused).
+      if (!(await this.isDataActive(userId))) {
+        this.logger.log(`people-sync skipped  project=${projectId}  (account data paused)`)
+        return { processed: 0, connections: [] } satisfies ProjectPeopleSyncResult
+      }
+      return this.syncPeopleForProject(userId, projectId)
+    })
+  }
+
+  private async isDataActive(userId: string): Promise<boolean> {
+    return this.dataAccess ? this.dataAccess.isActive(userId) : true
   }
 
   /**
@@ -112,6 +124,8 @@ export class PeopleSyncService {
    */
   async startResyncIfStale(userId: string, projectId: string): Promise<boolean> {
     if (await this.isResyncing(userId, projectId)) return true
+    // Paused account: the list shows what's stored; nothing new is pulled.
+    if (!(await this.isDataActive(userId))) return false
 
     let needsResync: boolean
     try {

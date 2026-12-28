@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Controller,
+  Get,
   Headers,
   HttpCode,
   HttpStatus,
@@ -9,32 +10,42 @@ import {
   Post,
   RawBody,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common'
 import { SkipThrottle, Throttle } from '@nestjs/throttler'
+import type { Response } from 'express'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
 import { BillingService } from './billing.service'
 import { StripeEventLedger } from '../common/stripe-event-ledger.service'
 import { ValidBody } from '../common/validation/zod.pipe'
 import { CheckoutSessionBody } from './billing.schemas'
+import type { SubscriptionSummary } from './subscription-summary'
 
 /**
- * Billing HTTP surface — two endpoints:
+ * Billing HTTP surface (Polar):
  *
  *   POST /billing/checkout-session
- *     Auth-required. Body: `{ planId }`. Returns `{ url }` —
- *     the hosted-checkout URL the frontend redirects the browser
- *     to (`window.location = url`). Wraps `BillingService`'s
- *     customer-get-or-create + Stripe Checkout Session creation.
+ *     Auth-required. Body: `{ planId }`. Returns `{ url }` — the Polar
+ *     checkout the frontend redirects the browser to.
+ *
+ *   GET  /billing/subscription            — the plan's live Polar state
+ *   POST /billing/subscription/cancel     — cancel at period (or trial) end
+ *   POST /billing/subscription/resume     — undo that
+ *     Auth-required; all three return `SubscriptionSummary`.
+ *
+ *   POST /billing/portal
+ *     Auth-required. Returns `{ url }` — a Polar customer-portal session
+ *     (payment method, invoices). 404 NO_CUSTOMER before a first checkout.
  *
  *   POST /billing/webhook
- *     NO auth — Stripe calls this directly. Verified by the
- *     `STRIPE_BILLING_WEBHOOK_SECRET` signature inside the
- *     service, deduped by event id (`StripeEventLedger`). Handles subscription lifecycle events (created /
- *     updated / deleted) and updates `accounts.plan_id` accordingly.
+ *     NO auth — Polar calls this directly. Verified by the
+ *     `POLAR_WEBHOOK_SECRET` signature inside the service, deduped by
+ *     `webhook-id` (the shared webhook ledger). Subscription lifecycle
+ *     events update `accounts.plan_id` accordingly.
  *
- * The webhook endpoint is under `/billing/` (not `/webhooks/`,
- * which receives events about users' own tools).
+ * The webhook endpoint is under `/billing/` (not `/webhooks/`, which
+ * receives events about users' own tools).
  */
 @Controller('billing')
 export class BillingController {
@@ -42,7 +53,7 @@ export class BillingController {
 
   constructor(
     private readonly billingService: BillingService,
-    private readonly stripeEventLedger: StripeEventLedger,
+    private readonly eventLedger: StripeEventLedger,
   ) {}
 
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
@@ -62,39 +73,78 @@ export class BillingController {
     )
   }
 
+  @Get('subscription')
+  @UseGuards(SupabaseAuthGuard)
+  getSubscription(@Req() req: any): Promise<SubscriptionSummary> {
+    return this.billingService.getSubscription(req.authUser.id)
+  }
+
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Post('subscription/cancel')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(SupabaseAuthGuard)
+  cancelSubscription(@Req() req: any): Promise<SubscriptionSummary> {
+    return this.billingService.cancelSubscription(req.authUser.id)
+  }
+
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Post('subscription/resume')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(SupabaseAuthGuard)
+  resumeSubscription(@Req() req: any): Promise<SubscriptionSummary> {
+    return this.billingService.resumeSubscription(req.authUser.id)
+  }
+
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Post('portal')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(SupabaseAuthGuard)
+  createPortalSession(@Req() req: any): Promise<{ url: string }> {
+    return this.billingService.createPortalSession(req.authUser.id)
+  }
+
   /**
-   * Synchronous: verify the signature (400 if bad), skip already-processed
-   * event ids, apply the event, then answer 200. A processing failure
-   * answers 500 so Stripe retries — previously this returned 200 before
-   * processing, so a transient DB error silently lost a plan change.
+   * Synchronous: verify the signature (403 if bad, 400 if malformed),
+   * skip already-processed deliveries, apply the event, then answer 200.
+   * An event type the SDK doesn't know answers 202. A processing failure
+   * answers 500 so Polar retries.
    */
-  // Stripe bursts and retries; a 429 would lose plan changes.
+  // Polar bursts and retries; a 429 would lose plan changes.
   @SkipThrottle()
   @Post('webhook')
   @HttpCode(HttpStatus.OK)
   async handleWebhook(
     @RawBody() rawBody: Buffer,
-    @Headers('stripe-signature') sig: string,
-  ): Promise<{ ok: true; duplicate?: true }> {
-    if (!sig) throw new BadRequestException('Missing stripe-signature header')
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<{ ok: true; duplicate?: true; ignored?: true }> {
+    const verified = await this.billingService.verifyWebhook(rawBody, headers)
 
-    const event = this.billingService.verifyWebhook(rawBody, sig)
+    if (verified.kind === 'unknown_type') {
+      this.logger.log(
+        `Billing webhook  id=${verified.id}  unknown type ${verified.type ?? '(none)'} — accepted, ignored`,
+      )
+      res.status(HttpStatus.ACCEPTED)
+      return { ok: true, ignored: true }
+    }
 
-    if (await this.stripeEventLedger.isProcessed(event.id)) {
-      this.logger.log(`Billing webhook  id=${event.id}  already processed — skipping`)
+    // Namespaced: the ledger table also holds Stripe event ids.
+    const ledgerId = `polar:${verified.id}`
+    if (verified.id && (await this.eventLedger.isProcessed(ledgerId))) {
+      this.logger.log(`Billing webhook  id=${verified.id}  already processed — skipping`)
       return { ok: true, duplicate: true }
     }
 
     try {
-      await this.billingService.processEvent(event)
+      await this.billingService.processEvent(verified.payload, verified.id)
     } catch (err) {
       this.logger.error(
-        `handleBillingWebhook failed  id=${event.id}  type=${event.type}: ${err instanceof Error ? err.message : String(err)}`,
+        `handleBillingWebhook failed  id=${verified.id}  type=${verified.payload.type}: ${err instanceof Error ? err.message : String(err)}`,
       )
       throw new InternalServerErrorException('Webhook processing failed')
     }
 
-    await this.stripeEventLedger.markProcessed(event.id, 'billing')
+    if (verified.id) await this.eventLedger.markProcessed(ledgerId, 'polar_billing')
     return { ok: true }
   }
 }

@@ -1,9 +1,9 @@
-import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common'
-import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
+import { Controller, Get, Query, Req } from '@nestjs/common'
+import { RequiresDataAccess } from '../../billing/data-access.guard'
 import { PosthogViewsService } from './views.service'
 import type { AuthenticatedRequest } from '../../common/types'
 
-@UseGuards(SupabaseAuthGuard)
+@RequiresDataAccess()
 @Controller('posthog/views')
 export class PosthogViewsController {
   constructor(private readonly posthogViewsService: PosthogViewsService) {}

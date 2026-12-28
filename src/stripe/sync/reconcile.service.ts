@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable, Logger, Optional } from '@nestjs/common'
+import { DataAccessService } from '../../billing/data-access.service'
 import { Cron } from '@nestjs/schedule'
 import { ConnectionsRepository } from '../../connections/connections.repository'
 import { ConnectionHealthService } from '../../connections/connection-health.service'
@@ -23,6 +24,7 @@ export class StripeReconcileService {
     private readonly health: ConnectionHealthService,
     private readonly cronLock: CronLockService,
     private readonly jobs: JobsService,
+    @Optional() private readonly dataAccess?: DataAccessService,
   ) {
     jobs.register<StripeAccountJob>(QUEUES.stripeReconcile, ({ accountId }) =>
       this.reconcileAccount(accountId, { rethrow: true }),
@@ -51,6 +53,7 @@ export class StripeReconcileService {
 
   private async queueAll(): Promise<void> {
     let queued = 0
+    let paused = 0
     for (let from = 0; ; from += PAGE) {
       const { data, error } = await this.stripeRepository.listCompleteAccountIds(from, from + PAGE - 1)
       if (error) {
@@ -58,18 +61,30 @@ export class StripeReconcileService {
         return
       }
       for (const { id } of (data ?? []) as { id: string }[]) {
+        // Paid-only: nothing new is pulled while every owner is paused.
+        if (this.dataAccess && !(await this.dataAccess.isStripeAccountActive(id))) {
+          paused++
+          continue
+        }
         await this.jobs.enqueue<StripeAccountJob>(QUEUES.stripeReconcile, id, { accountId: id })
         queued++
       }
       if (!data || data.length < PAGE) break
     }
-    this.logger.log(`  ► reconcile: queued ${queued} account(s)  window=${RECONCILE_WINDOW_HOURS}h`)
+    this.logger.log(
+      `  ► reconcile: queued ${queued} account(s)  window=${RECONCILE_WINDOW_HOURS}h` +
+        (paused > 0 ? `  skipped ${paused} (data paused)` : ''),
+    )
   }
 
   async reconcileAccount(
     stripeAccountId: string,
     { rethrow = false }: { rethrow?: boolean } = {},
   ): Promise<void> {
+    if (this.dataAccess && !(await this.dataAccess.isStripeAccountActive(stripeAccountId))) {
+      this.logger.log(`  reconcile ${stripeAccountId} skipped (account data paused)`)
+      return
+    }
     try {
       const now = Math.floor(Date.now() / 1000)
       const since = now - RECONCILE_WINDOW_HOURS * 3600

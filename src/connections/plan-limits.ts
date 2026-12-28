@@ -21,7 +21,7 @@ export interface PlanLimitPayload {
   statusCode: 403
   error: PlanLimitCode
   message: string
-  /** What hit the limit: 'project', or the connection type. */
+  /** What hit the limit: 'project', 'view', or the connection type. */
   resource: string
   planId: string
   limit: number | null
@@ -49,6 +49,8 @@ const DEFAULT_CONNECTIONS_PER_TYPE = 10
 interface PlanRow {
   name?: string | null
   max_projects?: number | null
+  /** null = unlimited (Pro). */
+  max_views_per_project?: number | null
   max_connections_per_type?: number | null
   allowed_connection_types?: string[] | null
   is_custom_plan?: boolean | null
@@ -124,6 +126,31 @@ export class PlanLimitsService {
         error: 'PLAN_LIMIT_REACHED',
         message: `Your ${plan.name ?? 'current'} plan allows up to ${cap} project${cap === 1 ? '' : 's'}. Remove one or upgrade to add another.`,
         resource: 'project',
+        planId,
+        limit: cap,
+      })
+    }
+  }
+
+  /**
+   * Before creating a view in `projectId`. `max_views_per_project` null
+   * (Pro) = unlimited; Starter allows 20 per project.
+   */
+  async assertCanAddView(userId: string, projectId: string): Promise<void> {
+    const { planId, plan } = await this.loadPlan(userId)
+    if (!plan || plan.is_custom_plan === true || plan.max_views_per_project == null) return
+
+    const cap = plan.max_views_per_project
+    const { count, error } = await this.connectionsRepository.countViewsInProject(userId, projectId)
+    if (error) {
+      this.logger.warn(`assertCanAddView: count failed (user=${userId}): ${error.message}`)
+      throw new InternalServerErrorException("Couldn't check your plan's limits. Please try again.")
+    }
+    if ((count ?? 0) >= cap) {
+      refuse({
+        error: 'PLAN_LIMIT_REACHED',
+        message: `Your ${plan.name ?? 'current'} plan allows up to ${cap} view${cap === 1 ? '' : 's'} per project. Remove one or upgrade to add another.`,
+        resource: 'view',
         planId,
         limit: cap,
       })

@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable, Logger, Optional } from '@nestjs/common'
+import { DataAccessService } from '../billing/data-access.service'
 import { Cron } from '@nestjs/schedule'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { ConnectionHealthService } from '../connections/connection-health.service'
@@ -39,6 +40,7 @@ export class SchedulerService {
     private readonly userTimezone: UserTimezoneService,
     private readonly cronLock: CronLockService,
     private readonly health: ConnectionHealthService,
+    @Optional() private readonly dataAccess?: DataAccessService,
   ) {}
 
   /**
@@ -74,7 +76,17 @@ export class SchedulerService {
 
     this.logger.log(`  → Found ${rows.length} row(s) to sync`)
 
-    for (const row of rows as unknown as PendingRow[]) {
+    // Paid-only: rows of paused accounts stay unsynced (nothing new is
+    // fetched for them); they're picked up once the account is active again.
+    const pending = rows as unknown as PendingRow[]
+    const owners = pending.map(r => r.views.user_id).filter((id): id is string => !!id)
+    const active = this.dataAccess ? await this.dataAccess.activeUsers(owners) : new Set(owners)
+    const runnable = pending.filter(r => !r.views.user_id || active.has(r.views.user_id))
+    if (runnable.length < pending.length) {
+      this.logger.log(`  → Skipped ${pending.length - runnable.length} row(s) of paused accounts`)
+    }
+
+    for (const row of runnable) {
       try {
         const value = await this.fetchValue(row)
         const { error: updateErr } = await this.viewsRepository.markValueSynced(row.id, value)

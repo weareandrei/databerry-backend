@@ -1,11 +1,11 @@
-import { BadRequestException, Controller, Get, Query, Req, UseGuards } from '@nestjs/common'
-import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
+import { BadRequestException, Controller, Get, Query, Req } from '@nestjs/common'
+import { RequiresDataAccess } from '../../billing/data-access.guard'
 import type { AuthenticatedRequest } from '../../common/types'
 import { SearchConsoleService } from './search-console.service'
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/
 
-@UseGuards(SupabaseAuthGuard)
+@RequiresDataAccess()
 @Controller('search-console')
 export class SearchConsoleController {
   constructor(private readonly service: SearchConsoleService) {}

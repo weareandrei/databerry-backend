@@ -27,4 +27,9 @@ export class ShortCache<T> {
       return value
     })
   }
+
+  /** Forget `key`, so the next `get` loads it again. */
+  delete(key: string): void {
+    this.entries.delete(key)
+  }
 }

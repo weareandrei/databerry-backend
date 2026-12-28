@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable, Logger, Optional } from '@nestjs/common'
+import { DataAccessService } from '../../billing/data-access.service'
 import { Cron } from '@nestjs/schedule'
 import { ConnectionsRepository } from '../../connections/connections.repository'
 import { CronLockService } from '../../common/cron-lock.service'
@@ -113,10 +114,16 @@ export class StripeBackfillService {
     private readonly health: ConnectionHealthService,
     private readonly jobs: JobsService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly dataAccess?: DataAccessService,
   ) {
     jobs.register<StripeAccountJob>(QUEUES.stripeAccountSync, ({ accountId }) =>
       this.runAccountSync(accountId),
     )
+  }
+
+  /** Paid-only: an account syncs while any user connected to it is active. */
+  private async isDataActive(stripeAccountId: string): Promise<boolean> {
+    return this.dataAccess ? this.dataAccess.isStripeAccountActive(stripeAccountId) : true
   }
 
   private syncRepos(): StripeSyncRepos {
@@ -397,6 +404,7 @@ export class StripeBackfillService {
   async retryIncompleteBackfills(): Promise<void> {
     await this.cronLock.runExclusive('stripe-backfill-sweep', 30 * 60, async () => {
       let queued = 0
+      let paused = 0
       for (let from = 0; ; from += SWEEP_PAGE) {
         const { data, error } = await this.stripeRepository.listIncompleteAccountIds(
           from,
@@ -405,6 +413,10 @@ export class StripeBackfillService {
         if (error) throw new Error(`list incomplete Stripe accounts: ${error.message}`)
         for (const { id } of (data ?? []) as { id: string }[]) {
           if (!(await this.hasCredentials(id))) continue
+          if (!(await this.isDataActive(id))) {
+            paused++
+            continue
+          }
           if (await this.jobs.pendingJobId(QUEUES.stripeAccountSync, id)) continue
           this.kickBackfill(id)
           queued++
@@ -412,6 +424,7 @@ export class StripeBackfillService {
         if (!data || data.length < SWEEP_PAGE) break
       }
       if (queued > 0) this.logger.log(`  → queued ${queued} incomplete Stripe backfill(s)`)
+      if (paused > 0) this.logger.log(`  → skipped ${paused} Stripe account(s) of paused accounts`)
     })
   }
 
@@ -442,6 +455,11 @@ export class StripeBackfillService {
     }
     if (!(await this.hasCredentials(stripeAccountId))) {
       this.logger.warn(`  ⚠ stripe-account-sync: no credentials left for ${stripeAccountId} — skipping`)
+      return
+    }
+    if (!(await this.isDataActive(stripeAccountId))) {
+      // Not an error: the 6-hourly sweep queues it again once an owner is active.
+      this.logger.log(`  stripe-account-sync: ${stripeAccountId} skipped (account data paused)`)
       return
     }
 

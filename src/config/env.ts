@@ -35,13 +35,14 @@ const core = z.object({
     ),
   WEBHOOK_BASE_URL: url.optional(),
   SENTRY_DSN: url.optional(),
+  POLAR_SERVER: z.enum(['sandbox', 'production']).optional(),
 })
 
 /** Feature → the variables it needs together. */
 const FEATURES: Record<string, string[]> = {
   'Direct Postgres (activity timeline, durable job queue)': ['DATABASE_URL'],
   'Browser access from the web app (CORS) and OAuth redirects': ['FRONTEND_URL'],
-  'Databerry billing (subscriptions)': ['STRIPE_SECRET_KEY', 'STRIPE_BILLING_WEBHOOK_SECRET'],
+  'Databerry billing (Polar subscriptions)': ['POLAR_ACCESS_TOKEN', 'POLAR_WEBHOOK_SECRET'],
   'Google Analytics + Search Console connections': ['GA_CLIENT_ID', 'GA_CLIENT_SECRET'],
   'Calendly connections': ['CALENDLY_CLIENT_ID', 'CALENDLY_CLIENT_SECRET'],
   'Sentry connections': ['SENTRY_CLIENT_ID', 'SENTRY_CLIENT_SECRET', 'SENTRY_INTEGRATION_SLUG'],
@@ -63,6 +64,10 @@ export function checkEnv(env: NodeJS.ProcessEnv = process.env): EnvReport {
   const present = Object.fromEntries(
     Object.entries(env).filter(([, v]) => typeof v === 'string' && v.trim() !== ''),
   )
+  // POLAR_API_KEY is another name for POLAR_ACCESS_TOKEN.
+  if (present.POLAR_ACCESS_TOKEN === undefined && present.POLAR_API_KEY !== undefined) {
+    present.POLAR_ACCESS_TOKEN = present.POLAR_API_KEY
+  }
 
   const errors: string[] = []
   const parsed = core.safeParse(present)

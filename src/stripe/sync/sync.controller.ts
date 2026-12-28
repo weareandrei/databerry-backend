@@ -1,6 +1,6 @@
-import { BadRequestException, Controller, Param, Post, Req, UseGuards } from '@nestjs/common'
+import { BadRequestException, Controller, Param, Post, Req } from '@nestjs/common'
 import { Throttle } from '@nestjs/throttler'
-import { SupabaseAuthGuard } from '../../auth/supabase-auth.guard'
+import { RequiresDataAccess } from '../../billing/data-access.guard'
 import type { AuthenticatedRequest } from '../../common/types'
 import { ValidBody } from '../../common/validation/zod.pipe'
 import { StripeLiveSyncService } from './live-sync.service'
@@ -9,7 +9,7 @@ import { ReloadBody } from './sync.schemas'
 const RELOAD_DAYS_MIN = 1
 const RELOAD_DAYS_MAX = 90 // hard cap — anything more is the backfill path's concern
 
-@UseGuards(SupabaseAuthGuard)
+@RequiresDataAccess()
 @Controller('stripe')
 export class StripeSyncController {
   constructor(private readonly liveSync: StripeLiveSyncService) {}

@@ -343,6 +343,16 @@ export class ConnectionsRepository {
       .eq('user_id', userId)
   }
 
+  /** How many views the user has in a project — for the plan's per-project cap. */
+  countViewsInProject(userId: string, projectId: string) {
+    return this.supabaseService
+      .getClient()
+      .from('views')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId)
+      .eq('project_id', projectId)
+  }
+
   findAccountPlan(userId: string) {
     return this.supabaseService
       .getClient()
@@ -356,7 +366,7 @@ export class ConnectionsRepository {
     return this.supabaseService
       .getClient()
       .from('subscriptions')
-      .select('name, max_projects, max_connections_per_type, allowed_connection_types, is_custom_plan')
+      .select('name, max_projects, max_views_per_project, max_connections_per_type, allowed_connection_types, is_custom_plan')
       .eq('id', planId)
       .maybeSingle()
   }

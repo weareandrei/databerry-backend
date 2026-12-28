@@ -1,37 +1,47 @@
 /**
- * Pure decision logic for the billing webhook — kept free of Stripe /
+ * Pure decision logic for the Polar billing webhook — kept free of Polar /
  * Supabase calls so it can be unit-tested (`billing-state.spec.ts`).
  *
- * Subscription status → effect on `accounts.plan_id`:
+ * Subscription state → effect on `accounts.plan_id`:
  *
  *   active, trialing      → GRANT  the subscription's plan
- *   past_due              → KEEP   whatever the account has now. Stripe is
- *                                  retrying the failed payment (Smart
- *                                  Retries / dunning); we give the user that
- *                                  grace window instead of locking them out
- *                                  on the first failed card charge. When
- *                                  retries run out Stripe moves the sub to
- *                                  `unpaid` or `canceled` (per the dashboard
- *                                  setting) and that event revokes. A
- *                                  past_due sub never GRANTS a plan it
- *                                  wasn't already giving.
- *   unpaid, incomplete,   → REVOKE (back to free) — but only when it's the
- *   incomplete_expired,            account's current subscription; a
- *   canceled, paused               non-current sub (e.g. an abandoned
- *                                  checkout) must not downgrade an account
- *                                  that's paying through another one.
- *   anything else         → KEEP (unknown future status: don't guess)
+ *   past_due              → KEEP   whatever the account has now. Polar is
+ *                                  retrying the failed payment (dunning);
+ *                                  we give the user that grace window
+ *                                  instead of locking them out on the
+ *                                  first failed charge. When retries run
+ *                                  out Polar revokes the subscription and
+ *                                  that event downgrades. A past_due sub
+ *                                  never GRANTS a plan it wasn't already
+ *                                  giving.
+ *   canceled, not ended   → KEEP   Polar's "cancel at period end": access
+ *                                  stays until `ends_at`, when Polar sends
+ *                                  `subscription.revoked`.
+ *   canceled + ended_at,  → REVOKE (back to free) — but only when it's the
+ *   trial_ended, unpaid,           account's current subscription; a
+ *   incomplete,                    non-current sub (e.g. an abandoned
+ *   incomplete_expired,            checkout) must not downgrade an account
+ *   paused                         that's paying through another one.
+ *   `subscription.revoked` → REVOKE (current subscription only), whatever
+ *                            the status says: access ends now.
+ *   anything else          → KEEP (unknown future status: don't guess)
  */
 
 export type SubscriptionEffect = 'grant' | 'keep' | 'revoke'
 
 const GRANTING = new Set(['active', 'trialing'])
 const KEEPING = new Set(['past_due'])
-const REVOKING = new Set(['unpaid', 'incomplete', 'incomplete_expired', 'canceled', 'paused'])
+const REVOKING = new Set(['trial_ended', 'unpaid', 'incomplete', 'incomplete_expired', 'paused'])
 
-export function subscriptionEffect(status: string): SubscriptionEffect {
+export function subscriptionEffect(
+  status: string,
+  endedAt: string | null = null,
+): SubscriptionEffect {
   if (GRANTING.has(status)) return 'grant'
   if (KEEPING.has(status)) return 'keep'
+  // Polar marks a subscription `canceled` as soon as it's set to stop at the
+  // period end; it has only ended once `ended_at` is set.
+  if (status === 'canceled') return endedAt ? 'revoke' : 'keep'
   if (REVOKING.has(status)) return 'revoke'
   return 'keep'
 }
@@ -44,7 +54,7 @@ export type BillingAction =
 /**
  * What to do with one subscription event for one account.
  *
- * `currentSubscriptionId` is `accounts.stripe_subscription_id` (null when
+ * `currentSubscriptionId` is `accounts.polar_subscription_id` (null when
  * the account has none — which also covers plans set by hand, e.g. the
  * manual `UPDATE accounts SET plan_id = 'pro'` exemption: those are never
  * reverted by a webhook because no subscription "owns" them).
@@ -52,18 +62,19 @@ export type BillingAction =
 export function decideSubscriptionAction(input: {
   eventType: string
   status: string
+  endedAt?: string | null
   subscriptionId: string
   currentSubscriptionId: string | null
 }): BillingAction {
   const isCurrent = input.currentSubscriptionId === input.subscriptionId
 
-  if (input.eventType === 'customer.subscription.deleted') {
+  if (input.eventType === 'subscription.revoked') {
     return isCurrent
       ? { kind: 'revert_to_free' }
-      : { kind: 'ignore', reason: 'deleted subscription is not the account\'s current one' }
+      : { kind: 'ignore', reason: "revoked subscription is not the account's current one" }
   }
 
-  switch (subscriptionEffect(input.status)) {
+  switch (subscriptionEffect(input.status, input.endedAt ?? null)) {
     case 'grant':
       return { kind: 'set_plan' }
     case 'revoke':
@@ -75,18 +86,29 @@ export function decideSubscriptionAction(input: {
   }
 }
 
+function toMs(v: string | null | undefined): number | null {
+  if (!v) return null
+  const t = Date.parse(v)
+  return Number.isNaN(t) ? null : t
+}
+
 /**
- * True when an event is older than the last one applied to the account,
- * i.e. Stripe delivered it out of order and applying it would roll the
- * account back. Both values are Stripe `event.created` unix seconds;
- * `lastAppliedCreated` is `accounts.stripe_last_event_created` (null when
- * nothing has been recorded yet, or the column isn't there).
+ * True when an event describes an older state than the last one applied to
+ * the account, i.e. Polar delivered it out of order and applying it would
+ * roll the account back. `eventAt` is the subscription's `modified_at`
+ * (else the event timestamp); `lastAppliedAt` is
+ * `accounts.billing_last_event_at` (null when nothing has been recorded).
  *
- * Equal timestamps are NOT stale: `event.created` has 1-second resolution
- * and Stripe often emits created + updated in the same second, so ties
- * are applied in arrival order.
+ * Equal times are NOT stale: Polar sends several events for one change
+ * (e.g. `subscription.updated` + `subscription.active`) with the same
+ * `modified_at`; ties are applied in arrival order.
  */
-export function isStaleEvent(eventCreated: number, lastAppliedCreated: number | null | undefined): boolean {
-  if (lastAppliedCreated == null || !Number.isFinite(lastAppliedCreated)) return false
-  return eventCreated < lastAppliedCreated
+export function isStaleEvent(
+  eventAt: string | null | undefined,
+  lastAppliedAt: string | null | undefined,
+): boolean {
+  const event = toMs(eventAt)
+  const last = toMs(lastAppliedAt)
+  if (event === null || last === null) return false
+  return event < last
 }

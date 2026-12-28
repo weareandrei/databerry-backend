@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable, Logger, Optional } from '@nestjs/common'
+import { DataAccessService } from '../billing/data-access.service'
 import { Cron } from '@nestjs/schedule'
 import { CronLockService } from '../common/cron-lock.service'
 import { isMissingSchemaError, warnOnce } from '../common/schema-compat'
@@ -54,7 +55,13 @@ export class AiInsightsService {
     private readonly generator: AiInsightsGenerator,
     private readonly userSettings: UserSettingsService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly dataAccess?: DataAccessService,
   ) {}
+
+  /** Paid-only: a paused account keeps its last read but gets no new one. */
+  private async isDataActive(userId: string): Promise<boolean> {
+    return this.dataAccess ? this.dataAccess.isActive(userId) : true
+  }
 
   /** What Home shows. */
   async getForUser(userId: string, email: string | null): Promise<AiInsightsResponse> {
@@ -76,6 +83,7 @@ export class AiInsightsService {
       const { data: attempt } = await this.repo.findLatestAttempt(userId)
       if (attempt && Date.now() - Date.parse(attempt.created_at as string) < RETRY_AFTER_MS)
         return { status: 'none', ...empty, reason: attempt.error ? 'failed' : null }
+      if (!(await this.isDataActive(userId))) return { status: 'none', ...empty }
       // Never read before: start now, the panel waits for it.
       void this.runForUser(userId, 'first visit')
       return { status: 'running', ...empty }
@@ -119,6 +127,9 @@ export class AiInsightsService {
     this.running.add(userId)
     const started = Date.now()
     try {
+      // Paid-only: no new read for a paused account (checked inside the
+      // "running" mark, so two callers can't both pass it).
+      if (!(await this.isDataActive(userId))) return
       const result = await this.generator.generate(userId, new Date(), await this.alreadyTold(userId))
       const { error } = await this.repo.insert(userId, { stable: result.stable, items: result.items, reason: result.reason })
       if (error) throw new Error(error.message)
@@ -168,13 +179,20 @@ export class AiInsightsService {
         if (!isMissingSchemaError(error)) this.logger.warn(`active users: ${error.message}`)
         return
       }
-      for (const row of data ?? []) {
+      const rows = (data ?? []) as { user_id: string; email: string | null }[]
+      const active = this.dataAccess
+        ? await this.dataAccess.activeUsers(rows.map(r => r.user_id))
+        : new Set(rows.map(r => r.user_id))
+      const skipped = rows.length - rows.filter(r => active.has(r.user_id)).length
+      if (skipped > 0) this.logger.log(`AI insights morning run: ${skipped} user(s) skipped (data paused)`)
+      for (const row of rows) {
+        if (!active.has(row.user_id)) continue
         if (Date.now() > stopAt) {
           this.logger.warn('AI insights morning run out of time: the rest go next hour')
           break
         }
-        const userId = row.user_id as string
-        if (!aiInsightsEnabledFor(row.email as string | null)) continue
+        const userId = row.user_id
+        if (!aiInsightsEnabledFor(row.email)) continue
         if (!(await this.isMorningAndDue(userId))) continue
         await this.runForUser(userId, 'morning')
       }

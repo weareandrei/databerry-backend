@@ -1,4 +1,5 @@
-import { BadGatewayException, Injectable, Logger } from '@nestjs/common'
+import { BadGatewayException, Injectable, Logger, Optional } from '@nestjs/common'
+import { DataAccessService } from '../../billing/data-access.service'
 import { and, eq, inArray } from 'drizzle-orm'
 import { ConnectionHealthService } from '../../connections/connection-health.service'
 import { ConnectionScopeService } from '../../connections/connection-scope'
@@ -35,7 +36,13 @@ export class PosthogActivityService {
     private readonly credentials: PosthogCredentialsService,
     private readonly health: ConnectionHealthService,
     private readonly db: DbService,
+    @Optional() private readonly dataAccess?: DataAccessService,
   ) {}
+
+  /** Paid-only: a paused account gets what's stored, nothing read live. */
+  private async isDataActive(userId: string): Promise<boolean> {
+    return this.dataAccess ? this.dataAccess.isActive(userId) : true
+  }
 
   /**
    * Every person's PostHog events in `[from, to)`, oldest first. `limit` is
@@ -48,6 +55,7 @@ export class PosthogActivityService {
     to: Date,
     limit: number,
   ): Promise<{ events: PersonPosthogEvent[]; truncated: boolean }> {
+    if (!(await this.isDataActive(userId))) return { events: [], truncated: false }
     const connections = await this.posthogConnections(userId, projectId)
     const perConnection = await Promise.all(
       connections.map(async connectionId => {
@@ -81,6 +89,7 @@ export class PosthogActivityService {
     limit: number,
     skip: ReadonlySet<string> = new Set(),
   ): Promise<PersonPosthogEvent[]> {
+    if (!(await this.isDataActive(userId))) return []
     const rows = await this.db
       .get()
       .select({

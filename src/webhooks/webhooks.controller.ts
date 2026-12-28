@@ -8,7 +8,9 @@ import {
   HttpCode,
   HttpStatus,
   BadRequestException,
+  Optional,
 } from '@nestjs/common'
+import { DataAccessService } from '../billing/data-access.service'
 import { SkipThrottle } from '@nestjs/throttler'
 import { CustomWebhookService } from './custom-webhook.service'
 import { PosthogWebhookService } from '../posthog/webhook/handler'
@@ -27,6 +29,7 @@ export class WebhooksController {
     private readonly customWebhookService: CustomWebhookService,
     private readonly posthogWebhookService: PosthogWebhookService,
     private readonly webhooksRepository: WebhooksRepository,
+    @Optional() private readonly dataAccess?: DataAccessService,
   ) {}
 
   @Post('posthog/:connectionId/:viewId')
@@ -66,6 +69,11 @@ export class WebhooksController {
     const { data: view, error } = await this.webhooksRepository.findViewConnectionId(viewId)
     if (error || !view || view.connection_id !== connectionId) {
       this.logger.warn(`PostHog webhook for view ${viewId} doesn't match connection ${connectionId} — ignored`)
+      return
+    }
+    // Paid-only: acknowledged (200 above) but not counted for a paused account.
+    if (this.dataAccess && !(await this.dataAccess.isConnectionActive(connectionId))) {
+      this.logger.log(`PostHog webhook for connection ${connectionId} not recorded — account data paused`)
       return
     }
     await this.posthogWebhookService.handlePosthogEvent(connectionId, viewId, payload)

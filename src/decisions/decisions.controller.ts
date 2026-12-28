@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common'
 import { Throttle } from '@nestjs/throttler'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
+import { RequiresDataAccess } from '../billing/data-access.guard'
 import type { AuthenticatedRequest } from '../common/types'
 import { ValidBody } from '../common/validation/zod.pipe'
 import { DecisionsService } from './decisions.service'
@@ -62,6 +63,7 @@ export class DecisionsController {
 
   /** Reads several providers and calls the AI — kept to a few a minute. */
   @Throttle({ default: { limit: 6, ttl: 60_000 } })
+  @RequiresDataAccess()
   @Post(':id/analysis')
   analyze(
     @Req() req: AuthenticatedRequest,

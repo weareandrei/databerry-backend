@@ -33,6 +33,7 @@ import { FeedbackModule } from './feedback/feedback.module'
 import { SuggestionsModule } from './suggestions/suggestions.module'
 import { PeopleModule } from './people/people.module'
 import { BillingModule } from './billing/billing.module'
+import { DataAccessModule } from './billing/data-access.module'
 import { FoundersJoinedModule } from './founders-joined/founders-joined.module'
 import { PushModule } from './push/push.module'
 import { AiInsightsModule } from './ai-insights/ai-insights.module'
@@ -56,6 +57,7 @@ import { ConnectionHealthInterceptor } from './connections/connection-health.int
     HealthModule,
     SupabaseModule,
     DbModule,
+    DataAccessModule,
     JobsModule,
     ProjectsModule,
     FoldersModule,

@@ -23,21 +23,4 @@ export class AccountsRepository {
       .select()
       .single()
   }
-
-  async startTrialIfUnset(
-    userId: string,
-    trialStartedAt: string,
-    trialEndsAt: string,
-  ) {
-    return this.supabaseService
-      .getClient()
-      .from('accounts')
-      .update({
-        trial_started_at: trialStartedAt,
-        trial_ends_at: trialEndsAt,
-      })
-      .eq('user_id', userId)
-      .is('trial_started_at', null)
-      .select()
-  }
 }

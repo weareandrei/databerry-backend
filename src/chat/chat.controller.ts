@@ -1,7 +1,7 @@
 import { chatErrorForUser } from './chat-errors'
-import { Controller, HttpException, HttpStatus, Logger, Post, Req, UseGuards } from '@nestjs/common'
+import { Controller, HttpException, HttpStatus, Logger, Post, Req } from '@nestjs/common'
 import { Throttle } from '@nestjs/throttler'
-import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
+import { RequiresDataAccess } from '../billing/data-access.guard'
 import { ChatService } from './chat.service'
 import type { AuthenticatedRequest } from '../common/types'
 import { ValidBody } from '../common/validation/zod.pipe'
@@ -18,7 +18,7 @@ import { ChatBody } from './chat.schemas'
  * — otherwise empty 500s would surface as "Unexpected end of JSON
  * input" on the frontend.
  */
-@UseGuards(SupabaseAuthGuard)
+@RequiresDataAccess()
 @Controller('chat')
 export class ChatController {
   private readonly logger = new Logger(ChatController.name)

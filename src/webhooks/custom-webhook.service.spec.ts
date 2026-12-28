@@ -4,7 +4,11 @@ import { CustomWebhookService } from './custom-webhook.service'
 
 const KEY = 'kwh_test'
 
-function makeService(overrides: Record<string, jest.Mock> = {}, webhookRow: Record<string, unknown> = {}) {
+function makeService(
+  overrides: Record<string, jest.Mock> = {},
+  webhookRow: Record<string, unknown> = {},
+  dataAccess?: { canUseConnectionType: jest.Mock },
+) {
   const repo = {
     findByWebhookId: jest
       .fn()
@@ -22,13 +26,31 @@ function makeService(overrides: Record<string, jest.Mock> = {}, webhookRow: Reco
   }
   const views = { findByConnectionId: jest.fn().mockResolvedValue({ data: [] }) }
   const push = { sendToUser: jest.fn().mockResolvedValue(1) }
-  const svc = new CustomWebhookService(repo as never, views as never, {} as never, push as never)
+  const svc = new CustomWebhookService(repo as never, views as never, {} as never, push as never, dataAccess as never)
   return { svc, repo, push }
 }
 
 const flush = () => new Promise(r => setImmediate(r))
 
 describe('CustomWebhookService.handleCustomWebhook', () => {
+  it('acknowledges but records nothing for a paused account or a plan without the API', async () => {
+    const dataAccess = { canUseConnectionType: jest.fn().mockResolvedValue(false) }
+    const { svc, repo, push } = makeService({}, {}, dataAccess)
+    const out = await svc.handleCustomWebhook('w1', KEY, { event: 'new_customer', title: 'x' })
+    expect(out).toEqual({ id: null, remainingToday: null, ignored: 'DATA_PAUSED' })
+    expect(dataAccess.canUseConnectionType).toHaveBeenCalledWith('u1', 'webhook')
+    expect(repo.insertEvent).not.toHaveBeenCalled()
+    await flush()
+    expect(push.sendToUser).not.toHaveBeenCalled()
+  })
+
+  it('still refuses a wrong key before looking at the plan', async () => {
+    const dataAccess = { canUseConnectionType: jest.fn().mockResolvedValue(false) }
+    const { svc } = makeService({}, {}, dataAccess)
+    await expect(svc.handleCustomWebhook('w1', 'nope', {})).rejects.toBeInstanceOf(UnauthorizedException)
+    expect(dataAccess.canUseConnectionType).not.toHaveBeenCalled()
+  })
+
   it('saves the event, pushes to the owner and reports what is left today', async () => {
     const { svc, repo, push } = makeService()
     const out = await svc.handleCustomWebhook('w1', KEY, {

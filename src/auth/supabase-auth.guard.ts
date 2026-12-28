@@ -34,6 +34,9 @@ export class SupabaseAuthGuard implements CanActivate {
     const request = context
       .switchToHttp()
       .getRequest<{ headers: Record<string, string | undefined>; authUser?: AuthUser }>()
+    // Already verified on this request (a guard listed twice, or
+    // DataAccessGuard running first). Only server code sets `authUser`.
+    if (request.authUser) return true
     const authHeader = request.headers['authorization']
 
     if (!authHeader?.startsWith('Bearer ')) {

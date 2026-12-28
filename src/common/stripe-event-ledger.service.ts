@@ -3,15 +3,19 @@ import { SupabaseService } from '../supabase/supabase.service'
 import { isMissingTableError, warnOnce } from './schema-compat'
 
 /**
- * Idempotency ledger for the Stripe billing webhook (`/billing/webhook`).
- * The `connect` source belongs to the archived Connect endpoint — see
- * `src/stripe/README.md`.
+ * Idempotency ledger for incoming payment-provider webhooks, in the
+ * `stripe_processed_events` table (named before billing moved to Polar):
+ *   - `polar_billing` — the Polar billing webhook (`/billing/webhook`),
+ *     ids stored as `polar:<webhook-id>`.
+ *   - `billing` — the old Stripe billing webhook (history only).
+ *   - `connect` — the archived Stripe Connect endpoint, see
+ *     `src/stripe/README.md`.
  *
- * Stripe delivers at-least-once and retries on any non-2xx, so the same
- * `event.id` can arrive more than once. Controllers check `isProcessed`
+ * Providers deliver at-least-once and retry on any non-2xx, so the same
+ * event id can arrive more than once. Controllers check `isProcessed`
  * after verifying the signature and call `markProcessed` only after the
  * event was handled successfully — a failed event is never recorded, so
- * Stripe's retry gets a fresh attempt.
+ * the provider's retry gets a fresh attempt.
  *
  * This is check-then-mark (not claim-first): two deliveries of the same
  * event racing each other can both run. The handlers are idempotent
@@ -44,7 +48,7 @@ export class StripeEventLedger {
     return !!data
   }
 
-  async markProcessed(eventId: string, source: 'connect' | 'billing'): Promise<void> {
+  async markProcessed(eventId: string, source: 'connect' | 'billing' | 'polar_billing'): Promise<void> {
     const { error } = await this.supabaseService
       .getClient()
       .from('stripe_processed_events')
@@ -58,7 +62,7 @@ export class StripeEventLedger {
       warnOnce(
         this.logger,
         'stripe_processed_events',
-        'stripe_processed_events table is missing — Stripe webhooks run WITHOUT dedupe. ' +
+        'stripe_processed_events table is missing — billing webhooks run WITHOUT dedupe. ' +
           'Apply scripts/2026-12-stripe-processed-events.sql.',
       )
       return

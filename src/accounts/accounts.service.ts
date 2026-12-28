@@ -1,8 +1,6 @@
 import { Injectable } from '@nestjs/common'
 import { AccountsRepository } from './accounts.repository'
-
-/** Length of the free trial granted on first dashboard open. */
-const TRIAL_DAYS = 7
+import { dataAccessFor, isTrialEligible, type DataAccess } from '../billing/data-access'
 
 export interface Account {
   id: string
@@ -29,12 +27,20 @@ export interface Account {
    */
   onboardingComplete: boolean
   /**
-   * NULL until the user's first post-onboarding dashboard open —
-   * the trial clock does NOT start at signup. Stamped (with
-   * `trialEndsAt`) by `startTrial`, exactly once, never reset.
+   * The account's trial, if it ever had one: the Starter Stripe trial
+   * (written by the billing webhook from the subscription) or an old
+   * card-less trial. NULL = never trialled.
    */
   trialStartedAt: string | null
   trialEndsAt: string | null
+  /**
+   * Whether Databerry is pulling new data for this account (paid plan or
+   * running trial), and if not, why and since when. See
+   * `billing/data-access.ts`.
+   */
+  dataAccess: DataAccess
+  /** True when checkout would give the 7-day Starter trial (never trialled or subscribed). */
+  trialEligible: boolean
   createdAt: string
   updatedAt: string
 }
@@ -65,42 +71,13 @@ export class AccountsService {
   }
 
   /**
-   * Start the user's 7-day free trial — called by the frontend the
-   * first time the dashboard renders after onboarding completes.
-   *
-   * Guarantees:
-   *   - IDEMPOTENT: a second call (second tab, remount, retry) finds
-   *     `trial_started_at` already set and returns the row unchanged.
-   *     The `.is('trial_started_at', null)` filter makes the stamp
-   *     atomic — two concurrent calls race on the DB row and exactly
-   *     one performs the update; the loser's update matches 0 rows
-   *     and falls through to a plain read.
-   *   - PAID USERS EXEMPT: a non-'free' `plan_id` (manual comp, real
-   *     subscription) never gets a trial clock — they'd gain nothing
-   *     and the eventual "trial ended" gate would be nonsense.
-   *
-   * The caller can tell whether THIS call started the trial by
-   * comparing `trialStartedAt` before/after — the frontend uses its
-   * own pre-call read (`trialStartedAt === null`) to decide whether
-   * to celebrate, so the endpoint stays a dumb idempotent stamp.
+   * Retired: the trial now starts through Stripe Checkout (Starter, card
+   * required). Kept as a harmless no-op because older app versions still
+   * call it on first dashboard open — it stamps nothing and returns the
+   * account.
    */
   async startTrial(userId: string): Promise<Account> {
-    const existing = await this.getOrCreateAccount(userId)
-    if (existing.trialStartedAt !== null) return existing
-    if (existing.planId !== 'free') return existing
-
-    const startedAt = new Date()
-    const endsAt = new Date(startedAt.getTime() + TRIAL_DAYS * 24 * 60 * 60 * 1000)
-
-    const { data, error } = await this.accountsRepository.startTrialIfUnset(
-      userId,
-      startedAt.toISOString(),
-      endsAt.toISOString(),
-    )
-
-    if (error) throw new Error(error.message)
-    if (!data || data.length === 0) return this.getOrCreateAccount(userId)
-    return this.toCamel(data[0])
+    return this.getOrCreateAccount(userId)
   }
 
   private toCamel(row: Record<string, unknown>): Account {
@@ -121,6 +98,8 @@ export class AccountsService {
       onboardingComplete: row.onboarding_complete === true,
       trialStartedAt: (row.trial_started_at as string | null) ?? null,
       trialEndsAt,
+      dataAccess: dataAccessFor(row),
+      trialEligible: isTrialEligible(row),
       createdAt: row.created_at as string,
       updatedAt: row.updated_at as string,
     }

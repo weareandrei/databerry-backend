@@ -14,6 +14,7 @@ function make(opts: {
   plan?: Record<string, unknown> | null
   projects?: number
   connections?: number
+  views?: number
   countError?: { message: string }
 }) {
   const repo = {
@@ -25,6 +26,9 @@ function make(opts: {
     countByTypes: jest
       .fn()
       .mockResolvedValue({ count: opts.connections ?? 0, error: opts.countError ?? null }),
+    countViewsInProject: jest
+      .fn()
+      .mockResolvedValue({ count: opts.views ?? 0, error: opts.countError ?? null }),
   }
   return { svc: new PlanLimitsService(repo as never), repo }
 }
@@ -113,5 +117,38 @@ describe('PlanLimitsService.assertCanAddConnection', () => {
     await expect(make({ plan: null, connections: 10 }).svc.assertCanAddConnection('u1', 'mcp')).rejects.toBeInstanceOf(
       ForbiddenException,
     )
+  })
+})
+
+describe('PlanLimitsService.assertCanAddView', () => {
+  const STARTER = { name: 'Starter', max_projects: 3, max_views_per_project: 20, is_custom_plan: false }
+
+  it('allows up to the plan cap per project', async () => {
+    const { svc, repo } = make({ account: { plan_id: 'starter', trial_ends_at: null }, plan: STARTER, views: 19 })
+    await expect(svc.assertCanAddView('u1', 'p1')).resolves.toBeUndefined()
+    expect(repo.countViewsInProject).toHaveBeenCalledWith('u1', 'p1')
+  })
+
+  it('refuses the 21st view on Starter with PLAN_LIMIT_REACHED / view', async () => {
+    const { svc } = make({ account: { plan_id: 'starter', trial_ends_at: null }, plan: STARTER, views: 20 })
+    const err = await svc.assertCanAddView('u1', 'p1').catch(e => e)
+    expect(err).toBeInstanceOf(ForbiddenException)
+    expect(err.getResponse()).toMatchObject({
+      statusCode: 403,
+      error: 'PLAN_LIMIT_REACHED',
+      resource: 'view',
+      planId: 'starter',
+      limit: 20,
+    })
+  })
+
+  it('treats a null cap (Pro) as unlimited without counting', async () => {
+    const { svc, repo } = make({
+      account: { plan_id: 'pro', trial_ends_at: null },
+      plan: { name: 'Pro', max_views_per_project: null },
+      views: 500,
+    })
+    await expect(svc.assertCanAddView('u1', 'p1')).resolves.toBeUndefined()
+    expect(repo.countViewsInProject).not.toHaveBeenCalled()
   })
 })

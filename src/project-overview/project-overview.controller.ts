@@ -1,5 +1,5 @@
-import { BadRequestException, Controller, Get, Query, Req, UseGuards } from '@nestjs/common'
-import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
+import { BadRequestException, Controller, Get, Query, Req } from '@nestjs/common'
+import { RequiresDataAccess } from '../billing/data-access.guard'
 import {
   ProjectOverviewService,
   type OverviewMode,
@@ -59,7 +59,7 @@ function parseNumberMetrics(value: string | undefined): readonly OverviewNumberM
   })
 }
 
-@UseGuards(SupabaseAuthGuard)
+@RequiresDataAccess()
 @Controller('project-overview')
 export class ProjectOverviewController {
   constructor(private readonly service: ProjectOverviewService) {}

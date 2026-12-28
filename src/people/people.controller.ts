@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common'
 import { Throttle } from '@nestjs/throttler'
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard'
+import { RequiresDataAccess } from '../billing/data-access.guard'
 import type { AuthenticatedRequest } from '../common/types'
 import { ValidBody } from '../common/validation/zod.pipe'
 import { SyncPeopleBody } from './people.schemas'
@@ -44,6 +45,7 @@ export class PeopleController {
    * `{ projectId }`.
    */
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @RequiresDataAccess()
   @Post('sync')
   sync(@Req() req: AuthenticatedRequest, @ValidBody(SyncPeopleBody) body: SyncPeopleBody) {
     if (!body?.projectId) {

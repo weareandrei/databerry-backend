@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { ConnectionsRepository } from '../connections/connections.repository'
+import { PlanLimitsService } from '../connections/plan-limits'
 import { isInProjectScope } from '../connections/connection-scope'
 import { PosthogLifecycleService } from '../posthog/lifecycle/hog-function'
 import { OwnershipService } from '../common/ownership.service'
@@ -56,6 +57,7 @@ export class ViewsService {
     private readonly posthogLifecycleService: PosthogLifecycleService,
     private readonly ownership: OwnershipService,
     private readonly userTimezone: UserTimezoneService,
+    private readonly planLimits: PlanLimitsService,
   ) {}
 
   async getViewsByFolder(folderId: string, userId: string, dateFrom?: string, dateTo?: string) {
@@ -217,6 +219,9 @@ export class ViewsService {
     // PostHog would register a hog function with THEIR credentials.
     await this.ownership.assertProject(dto.projectId, userId)
     if (dto.folderId) await this.ownership.assertFolder(dto.folderId, userId, dto.projectId)
+    // The plan's views-per-project cap (Starter 20, Pro unlimited) — held
+    // here, not only in the app.
+    await this.planLimits.assertCanAddView(userId, dto.projectId)
     if (dto.connectionId) {
       const conn = await this.ownership.getOwnedConnection(dto.connectionId, userId)
       // Same eligibility rules as `updateView`'s reassignment path.
