@@ -557,13 +557,15 @@ describe('Subscription management (settings)', () => {
       priceCents: 1500,
       currency: 'eur',
       interval: 'month',
+      granted: false,
     })
   })
 
-  it("reads 'none' when Polar no longer has the subscription", async () => {
+  it("reads a paid plan as granted when Polar no longer has the subscription", async () => {
     const { svc, polar } = withFakePolar(subscribed())
     polar.subscriptions.get.mockRejectedValueOnce(polarError(404))
-    await expect(svc.getSubscription('u1')).resolves.toMatchObject({ status: 'none' })
+    // Still on Pro in our database, with nothing in Polar behind it: given, not bought.
+    await expect(svc.getSubscription('u1')).resolves.toMatchObject({ status: 'active', granted: true })
   })
 
   it('cancels at period end and resumes', async () => {

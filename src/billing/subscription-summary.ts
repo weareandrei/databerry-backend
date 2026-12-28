@@ -25,6 +25,11 @@ export interface SubscriptionSummary {
   priceCents: number | null
   currency: string | null
   interval: 'month' | 'year' | null
+  /**
+   * A paid plan set on the account without a Polar subscription (given by
+   * hand, or left from the old Stripe billing): nothing to pay or cancel.
+   */
+  granted: boolean
 }
 
 function statusOf(status: string): SubscriptionSummary['status'] {
@@ -95,6 +100,9 @@ export function toSubscriptionSummary(
       priceCents: null,
       currency: null,
       interval: null,
+      // A paid plan with no subscription behind it was given, not bought.
+      granted: planId !== 'free',
+      ...(planId !== 'free' ? { status: 'active' as const } : {}),
     }
   }
   const cancelAtPeriodEnd = sub.cancel_at_period_end === true && !sub.ended_at
@@ -123,5 +131,6 @@ export function toSubscriptionSummary(
     priceCents: price.cents,
     currency: price.currency,
     interval: interval === 'month' || interval === 'year' ? interval : null,
+    granted: false,
   }
 }

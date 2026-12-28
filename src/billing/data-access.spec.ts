@@ -152,6 +152,7 @@ describe('toSubscriptionSummary', () => {
       priceCents: 900,
       currency: 'eur',
       interval: 'month',
+      granted: false,
     })
   })
 

@@ -104,6 +104,8 @@ export function dataAccessFor(
  */
 export function isTrialEligible(account: DataAccessAccount | null | undefined): boolean {
   if (!account) return true
+  // Someone already on a paid plan (bought or given) has nothing to trial.
+  if (account.plan_id && account.plan_id !== 'free') return false
   return (
     !account.trial_started_at &&
     !account.stripe_subscription_id &&
