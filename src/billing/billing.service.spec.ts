@@ -70,7 +70,7 @@ function subscription(status: string, extra: Record<string, unknown> = {}) {
     ended_at: null,
     product_id: 'prod_pro',
     customer: { id: 'cus_polar_1', external_id: 'u1' },
-    metadata: { databerry_user_id: 'u1', plan_id: 'pro' },
+    metadata: { foxpanel_user_id: 'u1', plan_id: 'pro' },
     prices: [
       { amount_type: 'fixed', price_amount: 1500, price_currency: 'eur', is_archived: false },
     ],
@@ -223,7 +223,7 @@ describe('BillingService.createCheckoutSession — trial (both plans, once per a
         products: [plan.polar_product_id],
         external_customer_id: 'u1',
         customer_email: 'a@b.co',
-        metadata: { databerry_user_id: 'u1', plan_id: planId },
+        metadata: { foxpanel_user_id: 'u1', plan_id: planId },
         discount_id: plan.polar_discount_id,
         allow_trial: true,
         trial_interval: 'day',
@@ -297,7 +297,7 @@ describe('Billing webhook — plan, trial dates and subscription end', () => {
     const svc = new BillingService(r as never)
     const sub = subscription('active', {
       customer: { id: 'cus_x', external_id: null },
-      metadata: { databerry_user_id: 'u7' },
+      metadata: { foxpanel_user_id: 'u7' },
     })
     await svc.processEvent(event('subscription.active', sub) as never)
     expect(r.findBillingState).toHaveBeenCalledWith('u7')

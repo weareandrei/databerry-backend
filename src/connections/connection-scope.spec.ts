@@ -83,7 +83,7 @@ describe('ConnectionScopeService.resolveProjectConnections', () => {
     const { svc, calls } = make([])
     await svc.resolveProjectConnections('u', P, 'revenue')
     expect(calls).toContain(`or:${JSON.stringify([`project_id.eq.${P},project_id.is.null`])}`)
-    expect(calls).toContain(`in:${JSON.stringify(['type', ['stripe', 'stripe_manual']])}`)
+    expect(calls).toContain(`in:${JSON.stringify(['type', ['stripe', 'stripe_manual', 'polar']])}`)
   })
 
   it('is project-only for people', async () => {

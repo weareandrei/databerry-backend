@@ -63,7 +63,7 @@ export interface TopListRenderable {
  * disambiguate parallel cards. Without this, a "how's revenue?"
  * question that hits both projects produces two charts titled
  * "Gross volume this week" — visually indistinguishable. With this,
- * they become "Gross volume this week · Databerry" / "· Taplaunch".
+ * they become "Gross volume this week · Foxpanel" / "· Taplaunch".
  */
 export interface RenderableCtx {
   /**
@@ -150,7 +150,7 @@ function fmtRange(input: Record<string, unknown>): string | undefined {
 /**
  * Resolve a display name for the connection a tool was called
  * against. Prefers the project name (more meaningful for the user —
- * "Databerry" vs. "Stripe on Databerry"), falls back to the
+ * "Foxpanel" vs. "Stripe on Foxpanel"), falls back to the
  * connection's own name when the connection is Common, and returns
  * undefined when neither is available.
  */

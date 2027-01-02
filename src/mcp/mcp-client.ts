@@ -239,7 +239,7 @@ export async function mcpInitialize(config: McpConnectionConfig, session?: McpSe
     params: {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: 'databerry', version: '1.0.0' },
+      clientInfo: { name: 'foxpanel', version: '1.0.0' },
     },
   }, session)
 }

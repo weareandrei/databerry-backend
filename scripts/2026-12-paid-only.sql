@@ -1,6 +1,6 @@
 -- ─── Paid-only data + card trial + new plan limits + Polar billing ──────
 --
--- Databerry now pulls new data only for accounts with a paid plan or a
+-- Foxpanel now pulls new data only for accounts with a paid plan or a
 -- running trial. Everyone else keeps the dashboard and what's already
 -- stored, but nothing new is fetched from their tools and their incoming
 -- webhooks are acknowledged without being recorded (see

@@ -78,9 +78,9 @@ export class FeedbackService {
       `Rating: ${rating}/5 ${emoji}  — ${ratingLabel}\n\n` +
       `Comment:\n` +
       `${message ? `"${message}"` : '(no comment provided)'}\n\n` +
-      `—\nSent via the databerry.app dashboard feedback widget`
+      `—\nSent via the foxpanel.app dashboard feedback widget`
 
-    const subject = `Databerry feedback: ${rating}/5 ${emoji} ${userEmail ? `from ${userEmail}` : ''}`.trim()
+    const subject = `Foxpanel feedback: ${rating}/5 ${emoji} ${userEmail ? `from ${userEmail}` : ''}`.trim()
 
     try {
       const result = await this.client.emails.send({

@@ -92,10 +92,12 @@ export async function fetchSubscriptions(
   tz: string,
 ): Promise<OverviewSubscriptionsResponse> {
   const conns = await deps.scope.resolveProjectConnections(userId, projectId, 'revenue')
-  const [totals, charges] = await Promise.all([
+  const [stripeTotals, polarTotals, charges] = await Promise.all([
     fetchSubscriptionTotals(deps, conns, range, tz),
+    fetchPolarSubscriptionTotals(deps, conns, range, tz),
     fetchProjectCharges(deps, conns, range.from, range.to, tz, ' (top customers)'),
   ])
+  const totals = mergeTotals(deps, stripeTotals, polarTotals)
   const divisor = minorUnits(totals?.currency ?? null)
   return {
     connected: conns.length > 0,
@@ -199,9 +201,19 @@ async function fetchTopCustomers(
   const top = [...paid].sort((a, b) => b[1] - a[1]).slice(0, TOP_CUSTOMERS)
   if (top.length === 0) return []
 
-  const { data, error } = await deps.stripeRepository.findCustomersByIds(top.map(([id]) => id))
+  // Stripe names are stored; Polar sends them with each payment.
+  const stripeIds = top.map(([id]) => id).filter(id => !id.startsWith('polar:'))
+  const { data, error } = stripeIds.length
+    ? await deps.stripeRepository.findCustomersByIds(stripeIds)
+    : { data: [], error: null }
   if (error) deps.logger.warn(`stripe_customers read failed: ${error.message}`)
-  const known = new Map((data ?? []).map(c => [c.id as string, c]))
+  const known = new Map<string, { name?: unknown; email?: unknown }>(
+    (data ?? []).map(c => [c.id as string, c]),
+  )
+  for (const r of charges.rows) {
+    if (r.customerId?.startsWith('polar:') && !known.has(r.customerId))
+      known.set(r.customerId, { name: r.customerName ?? null, email: r.customerEmail ?? null })
+  }
   const divisor = minorUnits(charges.currency)
   return top.map(([id, amount]) => {
     const email = (known.get(id)?.email as string | null) || null
@@ -212,4 +224,50 @@ async function fetchTopCustomers(
       paid: amount / divisor,
     }
   })
+}
+
+type Totals = SubscriptionTotals & { currency: string | null }
+
+/** Polar subscriptions of the project's Polar connections; null = none, or one couldn't be read. */
+async function fetchPolarSubscriptionTotals(
+  deps: OverviewDeps,
+  conns: { id: string; type?: string }[],
+  { from, to }: Period,
+  tz: string,
+): Promise<Totals | null> {
+  const polar = conns.filter(c => c.type === 'polar')
+  if (polar.length === 0 || !deps.polar) return null
+  const start = localMidnightUtc(from, tz)
+  const end = localMidnightUtc(addDaysToDateStr(to, 1), tz)
+  let out: Totals | null = null
+  for (const c of polar) {
+    try {
+      const t = await deps.polar.subscriptionTotals(c.id, start, end)
+      await deps.health.markOk(c.id)
+      out = mergeTotals(deps, out, t)
+    } catch (err) {
+      deps.logger.warn(`Polar subscriptions ${c.id} failed: ${String(err)}`)
+      await deps.health.markFailure(c.id, err)
+      return null
+    }
+  }
+  return out
+}
+
+/** Two sources' totals added up when they share a currency; otherwise the first wins. */
+function mergeTotals(deps: OverviewDeps, a: Totals | null, b: Totals | null): Totals | null {
+  if (!a) return b
+  if (!b) return a
+  if (a.currency && b.currency && a.currency !== b.currency) {
+    deps.logger.warn(`Subscriptions in ${b.currency} left out of a total in ${a.currency} (no FX conversion)`)
+    return a
+  }
+  return {
+    mrrCents: a.mrrCents + b.mrrCents,
+    previousMrrCents: a.previousMrrCents + b.previousMrrCents,
+    subscribers: a.subscribers + b.subscribers,
+    previousSubscribers: a.previousSubscribers + b.previousSubscribers,
+    cancelled: a.cancelled + b.cancelled,
+    currency: a.currency ?? b.currency,
+  }
 }

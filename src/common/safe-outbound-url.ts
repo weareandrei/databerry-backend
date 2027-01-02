@@ -130,7 +130,7 @@ export async function assertSafeOutboundUrl(raw: string, opts: SafeUrlOptions = 
   if (opts.trustedHosts?.includes(hostname)) return url
 
   if (isIP(hostname)) {
-    if (isBlockedAddress(hostname)) throw new UnsafeUrlError('That address is not reachable from Databerry.')
+    if (isBlockedAddress(hostname)) throw new UnsafeUrlError('That address is not reachable from Foxpanel.')
     return url
   }
 
@@ -141,7 +141,7 @@ export async function assertSafeOutboundUrl(raw: string, opts: SafeUrlOptions = 
     throw new UnsafeUrlError(`Couldn't resolve ${hostname}.`)
   }
   if (addresses.length === 0 || addresses.some(a => isBlockedAddress(a.address))) {
-    throw new UnsafeUrlError('That address is not reachable from Databerry.')
+    throw new UnsafeUrlError('That address is not reachable from Foxpanel.')
   }
   return url
 }

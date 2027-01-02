@@ -62,7 +62,7 @@ const REASON_MESSAGES: Record<PosthogErrorReason, string> = {
     "PostHog didn't accept the API key. It may have been deleted or rotated, or it belongs to the " +
     'other region (US vs. EU). Paste a new personal API key.',
   missing_permission:
-    'The PostHog API key is missing a permission Databerry needs. Create a personal API key with ' +
+    'The PostHog API key is missing a permission Foxpanel needs. Create a personal API key with ' +
     'read access to Query, Person, Event definition and Project.',
   no_project_access:
     "The PostHog API key can't read this project. Give the key access to it, or pick another project.",
@@ -189,6 +189,7 @@ export class PosthogApiClient {
     url: string,
     init?: RequestInit,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    asText = false,
   ): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       let res: Response
@@ -216,7 +217,7 @@ export class PosthogApiClient {
       if (res.ok) {
         // A misconfigured self-hosted host can answer 200 with an HTML page.
         try {
-          return (await res.json()) as T
+          return (asText ? await res.text() : await res.json()) as T
         } catch (err) {
           if ((err as { name?: string } | null)?.name === 'TimeoutError') {
             throw new PosthogApiError(504, `timed out after ${timeoutMs / 1000}s`, 'timeout')
@@ -247,6 +248,11 @@ export class PosthogApiClient {
 
   async getJson<T>(path: string): Promise<T> {
     return this.requestJson<T>(this.projectUrl(path))
+  }
+
+  /** A GET whose answer isn't JSON (recording snapshots come as JSON lines). */
+  async getText(path: string, timeoutMs?: number): Promise<string> {
+    return this.requestJson<string>(this.projectUrl(path), undefined, timeoutMs, true)
   }
 
   async postJson<T>(path: string, body: unknown, timeoutMs?: number): Promise<T> {

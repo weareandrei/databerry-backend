@@ -3,7 +3,7 @@
  * any HTTP library loads — so Sentry can instrument them.
  *
  * Off unless SENTRY_DSN is set. Not to be confused with `src/sentry/`,
- * which is Databerry's Sentry *integration* (users connecting their own
+ * which is Foxpanel's Sentry *integration* (users connecting their own
  * Sentry orgs).
  */
 import 'dotenv/config'

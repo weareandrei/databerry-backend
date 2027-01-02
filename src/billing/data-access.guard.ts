@@ -15,7 +15,7 @@ import { SupabaseService } from '../supabase/supabase.service'
 import { dataPausedPayload } from './data-access'
 import { DataAccessService } from './data-access.service'
 
-const ALLOW_PAUSED = 'databerry:allowWhenDataPaused'
+const ALLOW_PAUSED = 'foxpanel:allowWhenDataPaused'
 
 /**
  * Refuses provider-data routes for accounts whose data is paused (no paid

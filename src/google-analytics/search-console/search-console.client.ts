@@ -29,7 +29,7 @@ export interface SearchQueryRow {
  *   - `missing_scope` — the token predates the Search Console permission
  *     (connected before it was added); the user must reconnect Google.
  *   - `api_disabled`  — the Search Console API isn't enabled in the Google
- *     Cloud project that owns Databerry's OAuth client (operator setup).
+ *     Cloud project that owns Foxpanel's OAuth client (operator setup).
  *   - `unauthorized`  — Google rejected the token (access revoked in the
  *     Google account); the user must reconnect.
  *   - `no_access`     — the token works but may not read this site (the

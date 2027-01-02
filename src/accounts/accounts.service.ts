@@ -34,7 +34,7 @@ export interface Account {
   trialStartedAt: string | null
   trialEndsAt: string | null
   /**
-   * Whether Databerry is pulling new data for this account (paid plan or
+   * Whether Foxpanel is pulling new data for this account (paid plan or
    * running trial), and if not, why and since when. See
    * `billing/data-access.ts`.
    */

@@ -3,7 +3,7 @@ import type { LivePosthogEvent } from '../live/posthog-live-events'
 /**
  * Turns raw PostHog events into what a person's history shows: one row per
  * visit (its pages packed into `steps`) and one row per custom event. This
- * is what Databerry stores for active people, and how a live read is
+ * is what Foxpanel stores for active people, and how a live read is
  * shaped too, so the dialog looks the same either way.
  */
 

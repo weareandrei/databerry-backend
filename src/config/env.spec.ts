@@ -34,7 +34,7 @@ describe('checkEnv', () => {
 
   it('accepts a comma-separated FRONTEND_URL', () => {
     expect(
-      checkEnv({ ...valid, FRONTEND_URL: 'https://databerry.app, https://www.databerry.app' })
+      checkEnv({ ...valid, FRONTEND_URL: 'https://foxpanel.app, https://www.foxpanel.app' })
         .errors,
     ).toEqual([])
   })

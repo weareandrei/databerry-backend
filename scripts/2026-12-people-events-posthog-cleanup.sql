@@ -1,4 +1,4 @@
--- PostHog events are no longer copied into Databerry.
+-- PostHog events are no longer copied into Foxpanel.
 --
 -- The Timeline and each person's activity now read PostHog events live from
 -- PostHog (backend/src/people/live/). The app already ignores the PostHog rows

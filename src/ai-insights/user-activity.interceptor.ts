@@ -4,7 +4,7 @@ import type { AuthUser } from '../auth/supabase-auth.guard'
 import { AiInsightsService } from './ai-insights.service'
 
 /**
- * Every signed-in request counts as using Databerry. Runs after the guards,
+ * Every signed-in request counts as using Foxpanel. Runs after the guards,
  * so `authUser` is there on signed-in routes; it never holds a request up.
  */
 @Injectable()

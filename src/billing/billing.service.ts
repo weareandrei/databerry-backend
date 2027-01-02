@@ -46,7 +46,7 @@ const SUBSCRIPTION_EVENTS = new Set([
 ])
 
 /**
- * Billing service — Databerry charging users for subscriptions, through
+ * Billing service — Foxpanel charging users for subscriptions, through
  * Polar (merchant of record).
  *
  * Distinct from `src/stripe/`, which deals with the user's OWN Stripe
@@ -152,7 +152,7 @@ export class BillingService {
       (withTrial ? '&trial=1' : '') +
       '&checkout_id={CHECKOUT_ID}'
 
-    const metadata = { databerry_user_id: userId, plan_id: planId }
+    const metadata = { foxpanel_user_id: userId, plan_id: planId }
     const checkout = await polar.checkouts
       .create({
         products: [plan.polar_product_id],
@@ -263,13 +263,14 @@ export class BillingService {
     eventTimestamp: string,
     sub: PolarSubscription,
   ): Promise<void> {
-    const metadataUser = sub.metadata?.databerry_user_id
+    // Checkouts made before the rename carry the old key.
+    const metadataUser = sub.metadata?.foxpanel_user_id ?? sub.metadata?.databerry_user_id
     const userId =
       sub.customer?.external_id ||
       (typeof metadataUser === 'string' && metadataUser ? metadataUser : null)
     if (!userId) {
       this.logger.warn(
-        `Subscription ${sub.id} (${eventType}) has no external customer id or databerry_user_id`,
+        `Subscription ${sub.id} (${eventType}) has no external customer id or foxpanel_user_id`,
       )
       return
     }

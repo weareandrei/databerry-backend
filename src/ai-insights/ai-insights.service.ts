@@ -40,7 +40,7 @@ export function aiInsightsEnabledFor(email: string | null | undefined): boolean 
 
 /**
  * Home's insights: read by the AI each morning for people who use
- * Databerry, and when someone comes back after a week away.
+ * Foxpanel, and when someone comes back after a week away.
  */
 @Injectable()
 export class AiInsightsService {

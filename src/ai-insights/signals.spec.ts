@@ -1,5 +1,5 @@
 import { parseAnswer } from './parse-answer'
-import { computeSignals, table, type ProjectNumbers } from './signals'
+import { computeSignals, computeSituation, table, type ProjectNumbers } from './signals'
 
 const days = Array.from({ length: 31 }, (_, i) => new Date(Date.UTC(2026, 10, 21 + i)).toISOString().slice(0, 10))
 const flat = (v: number) => days.map(() => v)
@@ -130,5 +130,24 @@ describe('computeSignals at different sizes', () => {
     const pace = computeSignals(p).find(s => s.what.includes('on pace'))!
     expect(pace.what).toContain('8.3 of 31 days')
     expect(pace.notable).toBe(false)
+  })
+})
+
+describe('computeSituation', () => {
+  it('names a business with visitors but no income', () => {
+    expect(computeSituation(project({ revenue: flat(0) }))).toEqual([
+      'No revenue in the last 30 days (12,000 visitors, 360 sign-ups).',
+    ])
+  })
+
+  it('names sign-ups that never come, but only on real traffic', () => {
+    expect(computeSituation(project({ signups: flat(0) }))).toEqual([
+      'No sign-ups in the last 30 days, from 12,000 visitors.',
+    ])
+    expect(computeSituation(project({ visitors: flat(2), signups: flat(0) }))).toEqual([])
+  })
+
+  it('says nothing about a tool that isn’t connected', () => {
+    expect(computeSituation(project())).toEqual([])
   })
 })

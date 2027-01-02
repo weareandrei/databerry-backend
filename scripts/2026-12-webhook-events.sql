@@ -10,7 +10,7 @@
 --   connections_webhook.push_notifications
 --                             — per-webhook switch for phone notifications.
 --   push_tokens               — Expo push tokens of the owner's phones
---                               (the Databerry mobile app registers them).
+--                               (the Foxpanel mobile app registers them).
 --
 -- Idempotent — safe to run more than once.
 

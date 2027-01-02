@@ -226,6 +226,35 @@ export function computeSignals(p: ProjectNumbers): Signal[] {
   return out
 }
 
+/**
+ * Lasting facts rather than changes: a business with visitors but no
+ * revenue or sign-ups hasn't "changed", yet calling it stable would be
+ * wrong. Only for tools that are connected (a column with numbers in it).
+ */
+export function computeSituation(p: ProjectNumbers): string[] {
+  const d = p.daily.metrics
+  const last30 = (m: MetricKey) => {
+    const col = d[m]
+    return col && known(col).length > 0 ? sum(col.slice(-30)) : null
+  }
+  const visitors = last30('visitors')
+  const signups = last30('signups')
+  const revenue = last30('revenue')
+  const out: string[] = []
+  const seen = visitors !== null ? `${fmt('visitors', visitors)} visitors` : null
+
+  if (revenue === 0) {
+    out.push(
+      `No revenue in the last 30 days${seen ? ` (${seen}` : ''}${seen && signups !== null ? `, ${fmt('signups', signups)} sign-ups)` : seen ? ')' : ''}.`,
+    )
+  }
+  if (signups === 0 && visitors !== null && visitors >= 100) {
+    out.push(`No sign-ups in the last 30 days, from ${seen}.`)
+  }
+  if (visitors === 0) out.push('No visitors recorded in the last 30 days: the tracking may not be on the site.')
+  return out
+}
+
 function weekday(date: string | undefined): string {
   if (!date) return 'day'
   return new Date(`${date}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })

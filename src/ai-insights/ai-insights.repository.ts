@@ -22,7 +22,7 @@ export class AiInsightsRepository {
       .upsert({ user_id: userId, email, last_active_at: new Date().toISOString() }, { onConflict: 'user_id' })
   }
 
-  /** Everyone who used Databerry since `since`. */
+  /** Everyone who used Foxpanel since `since`. */
   findActiveSince(since: string) {
     return this.db.from('user_activity').select('user_id, email, last_active_at').gte('last_active_at', since)
   }

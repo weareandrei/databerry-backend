@@ -9,5 +9,6 @@ import { SearchConsoleService } from './search-console.service'
   imports: [ConnectionsRepositoriesModule, ProjectsModule, GoogleAnalyticsConnectionModule],
   controllers: [SearchConsoleController],
   providers: [SearchConsoleService],
+  exports: [SearchConsoleService],
 })
 export class SearchConsoleModule {}

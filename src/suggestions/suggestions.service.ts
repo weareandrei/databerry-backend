@@ -8,7 +8,7 @@ import { Resend } from 'resend'
  *
  * Why a separate service from `FeedbackService`:
  *   - Different signal. Feedback is sentiment ("how are you
- *     finding Databerry?"); suggestions are concrete asks ("can
+ *     finding Foxpanel?"); suggestions are concrete asks ("can
  *     you add X"). Mixing them in one inbox makes it harder to
  *     keep a real product backlog from the latter without the
  *     ambient grumbling of the former drowning it out.
@@ -69,11 +69,11 @@ export class SuggestionsService {
       `${headerLine}\n\n` +
       `Suggestion:\n` +
       `"${suggestion}"\n\n` +
-      `—\nSent via the databerry.app sidebar suggestion widget`
+      `—\nSent via the foxpanel.app sidebar suggestion widget`
 
     const subject = userEmail
-      ? `Databerry suggestion from ${userEmail}`
-      : `Databerry suggestion`
+      ? `Foxpanel suggestion from ${userEmail}`
+      : `Foxpanel suggestion`
 
     try {
       const result = await this.client.emails.send({

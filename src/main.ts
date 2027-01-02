@@ -32,8 +32,8 @@ async function bootstrap() {
   app.set('trust proxy', Number(process.env.TRUST_PROXY ?? 1))
 
   // FRONTEND_URL may be a single URL or a comma-separated list — lets us
-  // allowlist both the bare apex ("https://databerry.app") and the www
-  // subdomain ("https://www.databerry.app") from the same env var, which
+  // allowlist both the bare apex ("https://foxpanel.app") and the www
+  // subdomain ("https://www.foxpanel.app") from the same env var, which
   // the browser treats as distinct origins for CORS purposes.
   //
   // For server-issued redirects (OAuth callbacks) only the FIRST entry is

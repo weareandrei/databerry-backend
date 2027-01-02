@@ -47,7 +47,8 @@ export async function fetchStripeRevenueByBucketFromStorage(
   return { currency, buckets: bucketRows(rows, granularity, dateFrom, tz) }
 }
 
-function bucketRows(
+/** Sums charges per hour (from `dateFrom`'s midnight) or per local day. */
+export function bucketRows(
   rows: ChargeRow[],
   granularity: BucketGranularity,
   dateFrom: string,

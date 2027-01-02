@@ -1,3 +1,5 @@
+import { AdminModule } from './admin/admin.module'
+import { PolarRevenueModule } from './polar-revenue/polar-revenue.module'
 import { Module } from '@nestjs/common'
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core'
 import { ScheduleModule } from '@nestjs/schedule'
@@ -19,7 +21,7 @@ import { WebhooksModule } from './webhooks/webhooks.module'
 import { StripeModule } from './stripe/stripe.module'
 import { CalendlyModule } from './calendly/calendly.module'
 import { GoogleAnalyticsModule } from './google-analytics/google-analytics.module'
-// Databerry's Sentry *integration* (OAuth + views).
+// Foxpanel's Sentry *integration* (OAuth + views).
 import { SentryModule } from './sentry/sentry.module'
 import { VercelModule } from './vercel/vercel.module'
 import { SchedulerModule } from './scheduler/scheduler.module'
@@ -32,6 +34,7 @@ import { ContactModule } from './contact/contact.module'
 import { FeedbackModule } from './feedback/feedback.module'
 import { SuggestionsModule } from './suggestions/suggestions.module'
 import { PeopleModule } from './people/people.module'
+import { ProjectHealthModule } from './project-health/project-health.module'
 import { BillingModule } from './billing/billing.module'
 import { DataAccessModule } from './billing/data-access.module'
 import { FoundersJoinedModule } from './founders-joined/founders-joined.module'
@@ -42,6 +45,8 @@ import { ConnectionHealthInterceptor } from './connections/connection-health.int
 
 @Module({
   imports: [
+    PolarRevenueModule,
+    AdminModule,
     // Error tracking (no-op without SENTRY_DSN — see instrument.ts).
     ErrorTrackingModule.forRoot(),
     LoggerModule.forRoot(loggerConfig()),
@@ -80,6 +85,7 @@ import { ConnectionHealthInterceptor } from './connections/connection-health.int
     FeedbackModule,
     SuggestionsModule,
     PeopleModule,
+    ProjectHealthModule,
     BillingModule,
     FoundersJoinedModule,
     PushModule,

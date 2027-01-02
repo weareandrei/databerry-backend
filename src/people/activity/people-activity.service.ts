@@ -53,7 +53,7 @@ export interface PersonActivityRow {
 }
 
 /**
- * Databerry's own copy of recent activity, for the people looked at most.
+ * Foxpanel's own copy of recent activity, for the people looked at most.
  *
  * Kept: identified people (an email, or a Stripe customer) seen in the last
  * 30 days — up to 6 months of their history each, summarised into visits

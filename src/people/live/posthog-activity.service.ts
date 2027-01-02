@@ -80,7 +80,7 @@ export class PosthogActivityService {
 
   /**
    * One person's latest PostHog events, newest first, at most `limit` per
-   * connection. Connections in `skip` (already stored in Databerry) aren't read.
+   * connection. Connections in `skip` (already stored in Foxpanel) aren't read.
    */
   async eventsForPerson(
     userId: string,

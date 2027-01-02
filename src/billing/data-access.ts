@@ -1,5 +1,5 @@
 /**
- * Whether Databerry pulls NEW data for an account — the paid-only rule.
+ * Whether Foxpanel pulls NEW data for an account — the paid-only rule.
  *
  * Pure (no I/O) so it can be unit-tested (`data-access.spec.ts`);
  * `DataAccessService` loads the account row and caches the answer.
@@ -118,11 +118,11 @@ export function isTrialEligible(account: DataAccessAccount | null | undefined): 
 export function dataPausedMessage(reason: PausedReason | null): string {
   switch (reason) {
     case 'trial_ended':
-      return 'Your free trial has ended, so Databerry has stopped fetching new data. Subscribe to turn it back on.'
+      return 'Your free trial has ended, so Foxpanel has stopped fetching new data. Subscribe to turn it back on.'
     case 'subscription_ended':
-      return 'Your subscription has ended, so Databerry has stopped fetching new data. Subscribe again to turn it back on.'
+      return 'Your subscription has ended, so Foxpanel has stopped fetching new data. Subscribe again to turn it back on.'
     default:
-      return 'Databerry fetches new data only on a paid plan or a free trial. Start your trial to turn it on.'
+      return 'Foxpanel fetches new data only on a paid plan or a free trial. Start your trial to turn it on.'
   }
 }
 

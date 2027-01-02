@@ -20,7 +20,7 @@ interface ExpoTicket {
 }
 
 /**
- * Phone notifications through Expo's push service. The Databerry mobile
+ * Phone notifications through Expo's push service. The Foxpanel mobile
  * app registers each phone's Expo push token (`POST /push-tokens`); a
  * send goes to every phone of that user.
  *

@@ -17,6 +17,8 @@ import { SyncPeopleBody } from './people.schemas'
 import { PeopleService } from './people.service'
 import { PeopleSyncService } from './people-sync.service'
 import { PeopleTimelineService } from './timeline/people-timeline.service'
+import { PosthogIdentityService } from './live/posthog-identity.service'
+import { PosthogRecordingsService } from './live/posthog-recordings.service'
 
 /**
  * `GET /people` read surface for the cross-platform people graph
@@ -25,6 +27,9 @@ import { PeopleTimelineService } from './timeline/people-timeline.service'
  *   GET /people?projectId=…&search=…&limit=…&autoResync=  → { people, isResyncing }
  *   GET /people/:id                            → person + identifiers
  *   GET /people/:id/events?limit=…             → person's timeline
+ *   GET /people/:id/recordings                 → their PostHog session recordings
+ *   GET /people/:id/recordings/:conn/:rec/sources        → the recording's blocks
+ *   GET /people/:id/recordings/:conn/:rec/events?start&end → rrweb events of some blocks
  *
  * Write: `POST /people/sync` — populate the people index from all
  * project connections. Population otherwise happens server-side.
@@ -36,6 +41,8 @@ export class PeopleController {
     private readonly peopleService: PeopleService,
     private readonly peopleSyncService: PeopleSyncService,
     private readonly peopleTimelineService: PeopleTimelineService,
+    private readonly recordings: PosthogRecordingsService,
+    private readonly identity: PosthogIdentityService,
   ) {}
 
   /**
@@ -110,6 +117,20 @@ export class PeopleController {
     return this.peopleTimelineService.getTimeline(req.authUser.id, projectId, from, to)
   }
 
+  /** Who in the project has session recordings. Declared before `:id`, like `timeline`. */
+  @Get('recordings')
+  projectRecordings(@Req() req: AuthenticatedRequest, @Query('projectId') projectId: string) {
+    if (!projectId) throw new BadRequestException('projectId is required')
+    return this.recordings.projectSummary(req.authUser.id, projectId)
+  }
+
+  /** Why the project's PostHog gives no people, for the empty Users page. Declared before `:id`. */
+  @Get('source-check')
+  sourceCheck(@Req() req: AuthenticatedRequest, @Query('projectId') projectId: string) {
+    if (!projectId) throw new BadRequestException('projectId is required')
+    return this.identity.check(req.authUser.id, projectId)
+  }
+
   @Get(':id')
   getOne(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
     return this.peopleService.getPerson(req.authUser.id, id)
@@ -124,5 +145,32 @@ export class PeopleController {
     return this.peopleService.getPersonEvents(req.authUser.id, id, {
       limit: limit ? Number(limit) : undefined,
     })
+  }
+
+  @Get(':id/recordings')
+  listRecordings(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.recordings.listForPerson(req.authUser.id, id)
+  }
+
+  @Get(':id/recordings/:connectionId/:recordingId/sources')
+  recordingSources(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Param('connectionId') connectionId: string,
+    @Param('recordingId') recordingId: string,
+  ) {
+    return this.recordings.sources(req.authUser.id, id, connectionId, recordingId)
+  }
+
+  @Get(':id/recordings/:connectionId/:recordingId/events')
+  recordingEvents(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Param('connectionId') connectionId: string,
+    @Param('recordingId') recordingId: string,
+    @Query('start') start: string,
+    @Query('end') end: string,
+  ) {
+    return this.recordings.events(req.authUser.id, id, connectionId, recordingId, Number(start), Number(end))
   }
 }

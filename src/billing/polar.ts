@@ -1,7 +1,7 @@
 import { createPolar, webhooks } from '@polar-sh/sdk/2026-10'
 
 /**
- * Polar (polar.sh, merchant of record) — what users pay Databerry with.
+ * Polar (polar.sh, merchant of record) — what users pay Foxpanel with.
  * Pinned to API version 2026-10 through the SDK's versioned entry point.
  *
  * Env:

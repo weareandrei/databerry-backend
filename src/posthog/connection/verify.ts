@@ -5,7 +5,7 @@ const logger = new Logger('PosthogVerify')
 
 /** The most common mix-up: the project key (`phc_…`) instead of a personal key (`phx_…`). */
 export const PHC_KEY_MESSAGE =
-  "That's a PostHog project API key (it starts with phc_). Databerry needs a " +
+  "That's a PostHog project API key (it starts with phc_). Foxpanel needs a " +
   'personal API key instead — it starts with phx_. Create one in PostHog under ' +
   'your avatar → Settings → Personal API keys.'
 
@@ -110,7 +110,7 @@ async function checkKeyScopes(host: string, apiKey: string): Promise<void> {
   if (missing.length === 0) return
   throw new BadRequestException(
     `This PostHog API key is missing ${missing.length === 1 ? 'a permission' : 'permissions'} ` +
-      `Databerry needs: ${missing.join(', ')}. In PostHog, edit the personal API key (or create a ` +
+      `Foxpanel needs: ${missing.join(', ')}. In PostHog, edit the personal API key (or create a ` +
       'new one) and give it read access to Query, Person, Event definition and Project.',
   )
 }

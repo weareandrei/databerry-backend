@@ -149,7 +149,7 @@ export class CustomWebhookService {
     try {
       const { data: connection } = await this.webhooksRepository.findConnection(connectionId)
       if (!connection?.user_id) return
-      let heading = (connection.name as string | null) ?? 'Databerry'
+      let heading = (connection.name as string | null) ?? 'Foxpanel'
       if (connection.project_id) {
         const { data: project } = await this.webhooksRepository.findProjectName(
           connection.project_id as string,

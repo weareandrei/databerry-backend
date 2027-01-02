@@ -96,11 +96,11 @@ export class ProjectsService {
     try {
       const { data: connRows } = await this.connectionsRepository.findTypesByUserId(
         userId,
-        ['google_analytics', 'posthog', 'stripe', 'stripe_manual'],
+        ['google_analytics', 'posthog', 'stripe', 'stripe_manual', 'polar'],
       )
       const types = new Set((connRows ?? []).map(r => (r as { type: string }).type))
       hasTraffic = types.has('google_analytics') || types.has('posthog')
-      hasStripe = types.has('stripe') || types.has('stripe_manual')
+      hasStripe = types.has('stripe') || types.has('stripe_manual') || types.has('polar')
     } catch (err) {
       this.logger.warn(`Connection lookup for overview defaults failed: ${String(err)}`)
     }

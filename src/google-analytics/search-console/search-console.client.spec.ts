@@ -23,7 +23,7 @@ describe('querySearches', () => {
         row('clicked once', 1, 2),
         row('amplitude vs apty', 0, 1),
         row('databerries', 0, 20, 30),
-        row('databerry', 0, 20, 4),
+        row('foxpanel', 0, 20, 4),
       ],
     })
     const { rows, complete } = await querySearches(
@@ -33,7 +33,7 @@ describe('querySearches', () => {
       '2026-12-16',
     )
     expect(rows.map(r => r.query)).toEqual([
-      'databerry',
+      'foxpanel',
       'databerries',
       'clicked once',
       'amplitude vs apty',

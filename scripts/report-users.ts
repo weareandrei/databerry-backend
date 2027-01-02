@@ -184,7 +184,7 @@ async function main() {
 
   console.log(
     `\n${'='.repeat(72)}\n` +
-      `DATABERRY USER REPORT — ${users.length} user(s), ${projects.length} project(s), ` +
+      `FOXPANEL USER REPORT — ${users.length} user(s), ${projects.length} project(s), ` +
       `${views.length} view(s), ${connections.length} connection(s)\n` +
       `generated ${fmtDate(new Date().toISOString())}\n` +
       `${'='.repeat(72)}`,

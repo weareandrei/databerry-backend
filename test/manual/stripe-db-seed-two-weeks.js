@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Seed Databerry's cached Stripe tables directly in Supabase for the past 2 weeks.
+ * Seed Foxpanel's cached Stripe tables directly in Supabase for the past 2 weeks.
  *
  * Why this exists:
  *   - The "real Stripe" scripts under test/manual create genuine Stripe test-mode

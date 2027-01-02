@@ -1,3 +1,4 @@
+import type { PolarRevenueService } from '../polar-revenue/polar-revenue.service'
 import type { Logger } from '@nestjs/common'
 import type { ConnectionsRepository } from '../connections/connections.repository'
 import type { ConnectionHealthService } from '../connections/connection-health.service'
@@ -25,6 +26,8 @@ export interface OverviewDeps {
   connectionsRepository: ConnectionsRepository
   stripeRepository: StripeRepository
   scope: ConnectionScopeService
+  /** Polar as a revenue source; absent in tests and scripts that don't need it. */
+  polar?: PolarRevenueService
 }
 
 /**

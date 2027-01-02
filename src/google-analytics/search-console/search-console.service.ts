@@ -25,7 +25,7 @@ import { hostOf, pickSite } from './site-match'
  *   - `needs_reauth`     — Google rejected the stored credentials → reconnect
  *   - `no_site`          — this Google account has no verified Search Console
  *                          property for the project's website
- *   - `api_disabled`     — Search Console API off in Databerry's Google Cloud project
+ *   - `api_disabled`     — Search Console API off in Foxpanel's Google Cloud project
  */
 export type TopSearchesStatus =
   | 'ok'

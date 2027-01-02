@@ -2,7 +2,7 @@
 --
 -- A decision is a dated note a founder pins to their project's graph
 -- ("Switched from Google Ads to Facebook Ads"). It shows as a marker on
--- the overview chart, and Databerry can compare the weeks before and
+-- the overview chart, and Foxpanel can compare the weeks before and
 -- after it (see backend/src/decisions/).
 --
 --   happened_on  — the day it took effect (a date, not a time: decisions

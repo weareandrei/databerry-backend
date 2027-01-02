@@ -42,7 +42,7 @@ const core = z.object({
 const FEATURES: Record<string, string[]> = {
   'Direct Postgres (activity timeline, durable job queue)': ['DATABASE_URL'],
   'Browser access from the web app (CORS) and OAuth redirects': ['FRONTEND_URL'],
-  'Databerry billing (Polar subscriptions)': ['POLAR_ACCESS_TOKEN', 'POLAR_WEBHOOK_SECRET'],
+  'Foxpanel billing (Polar subscriptions)': ['POLAR_ACCESS_TOKEN', 'POLAR_WEBHOOK_SECRET'],
   'Google Analytics + Search Console connections': ['GA_CLIENT_ID', 'GA_CLIENT_SECRET'],
   'Calendly connections': ['CALENDLY_CLIENT_ID', 'CALENDLY_CLIENT_SECRET'],
   'Sentry connections': ['SENTRY_CLIENT_ID', 'SENTRY_CLIENT_SECRET', 'SENTRY_INTEGRATION_SLUG'],

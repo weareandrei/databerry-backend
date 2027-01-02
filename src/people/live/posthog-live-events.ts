@@ -7,7 +7,7 @@ import type { PosthogApiClient } from '../../posthog/posthog-api.client'
  * We used to copy every page view and custom event into `people_events`.
  * That table grew with the customer's traffic, only covered the time since
  * the connection was added, and PostHog does not support /query as an export
- * route. Now Databerry keeps only WHO is who (people + their PostHog
+ * route. Now Foxpanel keeps only WHO is who (people + their PostHog
  * distinct_ids) and asks PostHog for the events on screen when a page opens.
  * Each event's distinct_id says whose it is.
  *
@@ -30,7 +30,7 @@ export interface LivePosthogEvent {
   sessionId?: string
 }
 
-/** A live PostHog event, attached to the Databerry person it belongs to. */
+/** A live PostHog event, attached to the Foxpanel person it belongs to. */
 export interface PersonPosthogEvent extends LivePosthogEvent {
   personId: string
   connectionId: string
@@ -121,7 +121,7 @@ export function fetchPosthogEventsForPerson(
 
 /**
  * Timeline events of several people since `from`, oldest first, at most
- * `limit` — for filling Databerry's stored activity (not cached: each call
+ * `limit` — for filling Foxpanel's stored activity (not cached: each call
  * asks for a new window). The caller pages on by the last `occurredAt`.
  */
 export function fetchPosthogEventsForIdsSince(

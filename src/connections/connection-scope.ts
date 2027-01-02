@@ -42,7 +42,7 @@ export type ConnectionPurpose = 'traffic' | 'revenue' | 'people' | 'list'
 /** Connection types each purpose considers, in priority order (null = all). */
 export const PURPOSE_TYPES: Record<ConnectionPurpose, readonly string[] | null> = {
   traffic: ['google_analytics', 'posthog'],
-  revenue: ['stripe', 'stripe_manual'],
+  revenue: ['stripe', 'stripe_manual', 'polar'],
   people: ['stripe', 'stripe_manual', 'posthog'],
   list: null,
 }

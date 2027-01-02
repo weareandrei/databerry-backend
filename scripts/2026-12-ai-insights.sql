@@ -1,7 +1,7 @@
 -- AI insights on Home: a daily read of each user's numbers by the AI,
--- only for people who use Databerry (active in the last 7 days).
+-- only for people who use Foxpanel (active in the last 7 days).
 --
---   user_activity  when each user last used Databerry (written at most once
+--   user_activity  when each user last used Foxpanel (written at most once
 --                  an hour per user by the backend).
 --   ai_insights    each run's result; Home shows the latest one.
 --

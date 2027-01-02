@@ -1,4 +1,5 @@
-import { BadGatewayException, Injectable, Logger } from '@nestjs/common'
+import { BadGatewayException, Injectable, Logger, Optional } from '@nestjs/common'
+import { PolarRevenueService } from '../polar-revenue/polar-revenue.service'
 import { SupabaseService } from '../supabase/supabase.service'
 import { ConnectionsRepository } from '../connections/connections.repository'
 import { ConnectionHealthService } from '../connections/connection-health.service'
@@ -110,6 +111,7 @@ export class ProjectOverviewService {
     private readonly health: ConnectionHealthService,
     private readonly scope: ConnectionScopeService,
     private readonly sentryViews: SentryViewsService,
+    @Optional() private readonly polar?: PolarRevenueService,
   ) {
     this.deps = {
       logger: this.logger,
@@ -119,6 +121,7 @@ export class ProjectOverviewService {
       connectionsRepository,
       stripeRepository,
       scope,
+      polar,
     }
   }
 

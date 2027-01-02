@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Diagnose where the Stripe → Databerry pipeline is broken.
+ * Diagnose where the Stripe → Foxpanel pipeline is broken.
  *
  * The five places things can fail:
  *   1. Stripe doesn't actually have the data       → check via Stripe API

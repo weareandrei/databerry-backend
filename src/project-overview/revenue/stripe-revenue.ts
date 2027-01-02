@@ -4,9 +4,11 @@ import { localMidnightUtc } from '../../common/tz'
 import { minorUnits } from '../../stripe/views/currency'
 import type { BucketGranularity } from '../../google-analytics/google-analytics-data.client'
 import {
+  bucketRows,
   fetchStripeRevenueByBucketFromStorage,
   type RevenueBuckets,
 } from '../../stripe/views/live/revenue-by-bucket'
+import { fetchProjectCharges } from './project-charges'
 import {
   getConnectionProductFilter,
   getStripeAccountIdForConnection,
@@ -57,15 +59,19 @@ export async function fetchStripeRevenueForProject(
 
   if (!conns || conns.length === 0) return { currency: null, buckets: [] }
 
-  const { currency, accepted } = await collectStripeRevenue(
-    deps,
-    conns,
-    dateFrom,
-    dateTo,
-    gran,
-    tz,
-    '',
-  )
+  const collected = await collectStripeRevenue(deps, conns, dateFrom, dateTo, gran, tz, '')
+  let { currency } = collected
+  const accepted = [...collected.accepted]
+
+  // Polar orders, bucketed the same way, on the one-currency rule.
+  const polar = conns.filter(c => c.type === 'polar')
+  if (polar.length > 0) {
+    const charges = await fetchProjectCharges(deps, polar, dateFrom, dateTo, tz, ' (chart)')
+    if (charges && charges.rows.length > 0 && acceptRevenueCurrency(deps.logger, currency, charges.currency, charges.connectionId)) {
+      currency ??= charges.currency
+      accepted.push(bucketRows(charges.rows, gran, dateFrom, tz))
+    }
+  }
 
   const merged = new Map<number, number>()
   for (const buckets of accepted) {

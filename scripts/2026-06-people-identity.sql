@@ -2,7 +2,7 @@
 -- Cross-platform People (identity graph) — Phase 1 data layer
 -- ============================================================
 --
--- Introduces the foundation for "show a Databerry customer THEIR
+-- Introduces the foundation for "show a Foxpanel customer THEIR
 -- end-users and what those users did across PostHog / GA / Stripe".
 --
 -- Five tables, no behaviour yet (ingestion + matching come in later

@@ -13,6 +13,7 @@ const projectId = z.uuid().nullable()
 export const API_CREATED_CONNECTION_TYPES = [
   'posthog',
   'stripe_manual',
+  'polar',
   'webhook',
   'vercel',
   'mcp',

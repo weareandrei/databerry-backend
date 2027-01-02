@@ -235,6 +235,15 @@ export class ConnectionsRepository {
     return this.supabaseService.getClient().from('connections_stripe_manual').insert(row)
   }
 
+  insertPolar(row: {
+    connection_id: string
+    access_token: string
+    organization_id: string
+    organization_name: string
+  }) {
+    return this.supabaseService.getClient().from('connections_polar').insert(row)
+  }
+
   insertVercel(row: {
     connection_id: string
     api_token: string

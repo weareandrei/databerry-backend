@@ -11,6 +11,8 @@ import { PeopleSyncService } from './people-sync.service'
 import { PeopleRepository } from './people.repository'
 import { PeopleTimelineService } from './timeline/people-timeline.service'
 import { PosthogActivityService } from './live/posthog-activity.service'
+import { PosthogIdentityService } from './live/posthog-identity.service'
+import { PosthogRecordingsService } from './live/posthog-recordings.service'
 import { PeopleActivityRepository } from './activity/people-activity.repository'
 import { PeopleActivityService } from './activity/people-activity.service'
 import { CronLockService } from '../common/cron-lock.service'
@@ -35,6 +37,8 @@ import { CronLockService } from '../common/cron-lock.service'
     PeopleSyncService,
     PeopleTimelineService,
     PosthogActivityService,
+    PosthogRecordingsService,
+    PosthogIdentityService,
     PeopleActivityRepository,
     PeopleActivityService,
     CronLockService,

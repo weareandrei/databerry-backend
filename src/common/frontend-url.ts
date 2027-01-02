@@ -1,7 +1,7 @@
 /**
  * FRONTEND_URL is a comma-separated list (see `main.ts` CORS setup) so that
- * the apex (`https://databerry.app`) and the www subdomain
- * (`https://www.databerry.app`) can both be allowlisted from a single env
+ * the apex (`https://foxpanel.app`) and the www subdomain
+ * (`https://www.foxpanel.app`) can both be allowlisted from a single env
  * var. The browser treats them as distinct origins for CORS, so both must
  * appear there.
  *

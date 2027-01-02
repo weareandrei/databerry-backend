@@ -22,6 +22,7 @@ import { isInProjectScope } from './connection-scope'
 import { PlanLimitsService } from './plan-limits'
 import { verifyPosthogProjectAccess } from '../posthog/connection/verify'
 import { VercelApiClient } from '../vercel/vercel-api.client'
+import { resolvePolarOrganization } from '../polar-revenue/polar-revenue.service'
 import { isMissingSchemaError } from '../common/schema-compat'
 import { startOfUtcDay, WEBHOOK_DAILY_LIMIT } from '../webhooks/webhook-event'
 
@@ -510,6 +511,30 @@ export class ConnectionsService {
       }
     }
 
+    if (type === 'polar') {
+      const accessToken = typeof config.accessToken === 'string' ? config.accessToken.trim() : ''
+      if (!accessToken) throw new BadRequestException('A Polar organization access token is required.')
+      let org: { id: string; name: string }
+      try {
+        org = await resolvePolarOrganization(accessToken)
+      } catch (err) {
+        this.logger.warn(`Polar token check failed: ${String(err)}`)
+        throw new BadRequestException(
+          err instanceof Error && err.message ? err.message : "Polar didn't accept this token.",
+        )
+      }
+      return {
+        table: 'connections_polar',
+        insert: connectionId =>
+          this.connectionsRepository.insertPolar({
+            connection_id: connectionId,
+            access_token: encryptForUser(accessToken, userId),
+            organization_id: org.id,
+            organization_name: org.name,
+          }),
+      }
+    }
+
     if (type === 'vercel') {
       const apiToken = typeof config.apiToken === 'string' ? config.apiToken.trim() : ''
       if (!apiToken) throw new BadRequestException('A Vercel access token is required.')
@@ -517,7 +542,7 @@ export class ConnectionsService {
         await new VercelApiClient(apiToken).listProjects()
       } catch (err) {
         // The client's messages are user-readable; re-throw as 400 (a 401
-        // from our API would read as "your Databerry session expired").
+        // from our API would read as "your Foxpanel session expired").
         if (err instanceof UnauthorizedException) throw new BadRequestException(err.message)
         throw err
       }

@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common'
 import { SupabaseService } from '../supabase/supabase.service'
 
 /**
- * Reads / writes for Databerry's own billing (Polar). Needs
+ * Reads / writes for Foxpanel's own billing (Polar). Needs
  * scripts/2026-12-paid-only.sql (`subscriptions.polar_product_id`,
  * `polar_discount_id`, `accounts.polar_subscription_id`,
  * `billing_last_event_at`, `subscription_ended_at`). The old Stripe billing

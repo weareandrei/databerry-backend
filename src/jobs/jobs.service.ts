@@ -67,7 +67,7 @@ export class JobsService implements OnApplicationBootstrap, BeforeApplicationShu
     }
     this.boss = new PgBoss({
       connectionString: url,
-      application_name: 'databerry-jobs',
+      application_name: 'foxpanel-jobs',
       max: 4,
     })
     this.boss.on('error', err => this.logger.error(`pg-boss: ${String(err)}`))

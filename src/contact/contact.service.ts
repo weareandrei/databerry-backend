@@ -75,9 +75,9 @@ export class ContactService {
     const text =
       `From: ${fromEmail}\n\n` +
       `${message}\n\n` +
-      `—\nSent via the databerry.app contact form`
+      `—\nSent via the foxpanel.app contact form`
 
-    const subject = `Databerry contact: ${fromEmail}`
+    const subject = `Foxpanel contact: ${fromEmail}`
 
     try {
       const result = await this.client.emails.send({

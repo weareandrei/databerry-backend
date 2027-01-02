@@ -332,7 +332,7 @@ export class ChatService {
       : null
 
     const sections: string[] = [
-      "You are Databerry's data assistant. You help solo founders understand their business by answering questions about the data they've connected.",
+      "You are Foxpanel's data assistant. You help solo founders understand their business by answering questions about the data they've connected.",
       '',
       'PROJECTS:',
       projectLines,
@@ -498,7 +498,7 @@ export class ChatService {
 
     // Renderable enrichment context — map connectionId →
     // {name, projectName} so multi-project responses get unique
-    // titles ("Gross volume · Databerry" vs. just "Gross volume").
+    // titles ("Gross volume · Foxpanel" vs. just "Gross volume").
     const projectNamesById = new Map(projects.map(p => [p.id, p.name]))
     const connectionsById = new Map(
       connections.map(c => [

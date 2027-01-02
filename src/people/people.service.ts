@@ -85,7 +85,7 @@ export class PeopleService {
    * A person's event timeline, newest-first: stored Stripe events, plus
    * their PostHog activity as visits (`$visit`, pages packed in
    * `properties.steps`) and custom events. Active, identified people's
-   * PostHog activity comes from Databerry's own copy (`activity/`); anyone
+   * PostHog activity comes from Foxpanel's own copy (`activity/`); anyone
    * else's is read live and summarised the same way. Each side up to
    * `limit` (default 100). The oldest PostHog row carries
    * `properties.moreBefore` when older activity wasn't read.

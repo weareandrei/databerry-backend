@@ -1,3 +1,4 @@
+import { addDaysToDateStr, localMidnightUtc } from '../../common/tz'
 import { fetchAccountCharges, type ChargeRow } from '../../stripe/views/storage-queries'
 import type { OverviewDeps } from '../provider-call'
 import {
@@ -8,6 +9,9 @@ import {
 
 export interface ProjectCharge extends ChargeRow {
   account: SelectedStripeAccount
+  /** Set by sources that send the customer with each payment (Polar). */
+  customerName?: string | null
+  customerEmail?: string | null
 }
 
 export interface ProjectCharges {
@@ -24,7 +28,7 @@ export interface ProjectCharges {
  */
 export async function fetchProjectCharges(
   deps: OverviewDeps,
-  conns: { id: string }[],
+  conns: { id: string; type?: string }[],
   dateFrom: string,
   dateTo: string,
   tz: string,
@@ -65,6 +69,37 @@ export async function fetchProjectCharges(
     if (!acceptRevenueCurrency(deps.logger, out.currency, set.currency, connectionId)) continue
     out.currency ??= set.currency
     for (const r of set.rows) out.rows.push({ ...r, account: set.account })
+  }
+
+  // Polar: orders read live, added on the same one-currency rule.
+  const polar = conns.filter(c => c.type === 'polar')
+  if (polar.length > 0 && deps.polar) {
+    const start = localMidnightUtc(dateFrom, tz)
+    const end = localMidnightUtc(addDaysToDateStr(dateTo, 1), tz)
+    const sets = await Promise.all(
+      polar.map(c =>
+        deps
+          .polar!.charges(c.id, start, end)
+          .then(async set => {
+            await deps.health.markOk(c.id)
+            return { set, connectionId: c.id }
+          })
+          .catch(async err => {
+            deps.logger.warn(`Polar connection ${c.id} failed${failureSuffix}: ${String(err)}`)
+            await deps.health.markFailure(c.id, err)
+            out.failed = true
+            return null
+          }),
+      ),
+    )
+    for (const s of sets) {
+      if (!s) continue
+      if (!acceptRevenueCurrency(deps.logger, out.currency, s.set.currency, s.connectionId)) continue
+      out.currency ??= s.set.currency
+      const account = { connectionId: s.connectionId, accountId: `polar:${s.connectionId}`, productFilter: [] }
+      for (const r of s.set.rows) out.rows.push({ ...r, account })
+    }
+    if (out.connectionId === conns[0].id && selected.length === 0) out.connectionId = polar[0].id
   }
   return out
 }

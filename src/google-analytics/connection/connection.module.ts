@@ -13,6 +13,6 @@ import { ConnectionsModule } from '../../connections/connections.module'
     GoogleAnalyticsPropertiesService,
   ],
   controllers: [GoogleAnalyticsConnectionController],
-  exports: [GoogleAnalyticsOAuthService],
+  exports: [GoogleAnalyticsOAuthService, GoogleAnalyticsRepository],
 })
 export class GoogleAnalyticsConnectionModule {}

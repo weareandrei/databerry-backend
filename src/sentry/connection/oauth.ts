@@ -77,7 +77,7 @@ export class SentryOAuthService {
   readonly redirectUri = `${process.env.WEBHOOK_BASE_URL ?? 'http://localhost:3001'}/sentry/oauth/callback`
   readonly authBase = 'https://sentry.io'
   // Sentry's integration slug — the lowercase-hyphenated identifier of
-  // our Public Integration (e.g. `databerry`, not the long `client_id`
+  // our Public Integration (e.g. `foxpanel`, not the long `client_id`
   // hex string). Shown on the integration's settings page in Sentry as
   // "Slug". Required for the install URL to resolve; falls back to
   // `clientId` only so dev environments without it set fail with a
